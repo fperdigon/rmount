@@ -45,8 +45,15 @@ public enum HostKeyError: Error, Equatable, LocalizedError {
 public final class HostKeyVerifier {
     nonisolated public let knownHostsPath: String
     private let prompter: HostKeyPrompter
+    nonisolated private let keyscanPath: String
 
-    public init(knownHostsPath: String, prompter: HostKeyPrompter) {
+    public convenience init(knownHostsPath: String, prompter: HostKeyPrompter) {
+        self.init(knownHostsPath: knownHostsPath, prompter: prompter, keyscanPath: "/usr/bin/ssh-keyscan")
+    }
+
+    /// `keyscanPath` is replaceable so tests can stand in a scan that never finishes.
+    init(knownHostsPath: String, prompter: HostKeyPrompter, keyscanPath: String) {
+        self.keyscanPath = keyscanPath
         self.knownHostsPath = knownHostsPath
         self.prompter = prompter
         if !FileManager.default.fileExists(atPath: knownHostsPath) {
@@ -78,24 +85,27 @@ public final class HostKeyVerifier {
     }
 
     /// Blocking: runs `ssh-keyscan` / `ssh-keygen`. Safe to call from a background thread.
-    nonisolated public func inspect(host: String, port: Int) throws -> Inspection {
+    /// Throws `CancellationError` when `cancellation` is cancelled.
+    nonisolated public func inspect(host: String, port: Int,
+                                    cancellation: CancellationToken? = nil) throws -> Inspection {
         // A host starting with "-" would be read by ssh-keyscan as an option.
         guard !host.hasPrefix("-"), !host.unicodeScalars.contains(where: { RemoteName.isControl($0) }) else {
             throw HostKeyError.invalidHost
         }
         let existing = readExistingLines(host: host, port: port)
-        let liveLines = try keyscan(host: host, port: port)
+        let liveLines = try keyscan(host: host, port: port, cancellation: cancellation)
         guard !liveLines.isEmpty else {
             throw HostKeyError.keyscanFailed(stderr: "no host keys returned by ssh-keyscan")
         }
         if existing.isEmpty {
             let line = liveLines[0]
             return Inspection(host: host, port: port, liveLines: liveLines,
-                              outcome: .firstContact(line: line, fingerprint: try fingerprint(forKnownHostsLine: line)))
+                              outcome: .firstContact(line: line, fingerprint: try fingerprint(forKnownHostsLine: line, cancellation: cancellation)))
         }
         if !liveLines.contains(where: { existing.contains($0) }) {
-            let oldFp = (try? fingerprint(forKnownHostsLine: existing.first ?? "")) ?? "<unknown>"
-            let newFp = (try? fingerprint(forKnownHostsLine: liveLines.first ?? "")) ?? "<unknown>"
+            let oldFp = (try? fingerprint(forKnownHostsLine: existing.first ?? "", cancellation: cancellation)) ?? "<unknown>"
+            let newFp = (try? fingerprint(forKnownHostsLine: liveLines.first ?? "", cancellation: cancellation)) ?? "<unknown>"
+            try cancellation?.throwIfCancelled()     // `try?` above would hide it
             return Inspection(host: host, port: port, liveLines: liveLines,
                               outcome: .changed(oldFingerprint: oldFp, newFingerprint: newFp))
         }
@@ -149,12 +159,12 @@ public final class HostKeyVerifier {
         try combined.write(toFile: knownHostsPath, atomically: true, encoding: .utf8)
     }
 
-    nonisolated private func keyscan(host: String, port: Int) throws -> [String] {
-        let exe = "/usr/bin/ssh-keyscan"
+    nonisolated private func keyscan(host: String, port: Int,
+                                     cancellation: CancellationToken?) throws -> [String] {
         let r = try ProcessRunner.run(
-            executable: URL(fileURLWithPath: exe),
+            executable: URL(fileURLWithPath: keyscanPath),
             arguments: ["-T", "5", "-p", String(port), "-t", "ed25519,rsa,ecdsa", host],
-            timeout: 30)
+            timeout: 30, cancellation: cancellation)
         if r.status != 0 {
             throw HostKeyError.keyscanFailed(stderr: r.stderrString)
         }
@@ -164,14 +174,16 @@ public final class HostKeyVerifier {
             .filter { !$0.hasPrefix("#") && !$0.isEmpty }
     }
 
-    nonisolated private func fingerprint(forKnownHostsLine line: String) throws -> String {
+    nonisolated private func fingerprint(forKnownHostsLine line: String,
+                                         cancellation: CancellationToken?) throws -> String {
         // Write the line to a temp file and run ssh-keygen -lf <file>.
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("rmount-fp-\(UUID().uuidString)")
         try line.write(to: tmp, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tmp) }
         let r = try ProcessRunner.run(
-            executable: URL(fileURLWithPath: "/usr/bin/ssh-keygen"), arguments: ["-lf", tmp.path], timeout: 15)
+            executable: URL(fileURLWithPath: "/usr/bin/ssh-keygen"), arguments: ["-lf", tmp.path], timeout: 15,
+            cancellation: cancellation)
         guard r.status == 0 else { throw HostKeyError.fingerprintComputationFailed }
         let raw = r.stdoutString
         let parts = raw.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)

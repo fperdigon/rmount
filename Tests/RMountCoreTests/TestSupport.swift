@@ -21,7 +21,14 @@ struct FakeRclone {
                 with open(debug_file, "a") as f:
                     f.write("[RMOUNT_TEST_DEBUG] time=%.6f pid=%d thread=main %s\\n" % (time.time(), os.getpid(), event))
         debug_log("fake-rclone start (arguments and environment redacted)")
+        def hang():
+            # The test reads the pid to check that the process is really gone afterwards.
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hang.pid"), "w") as f:
+                f.write(str(os.getpid()))
+            time.sleep(60)
         if args and args[0] == "obscure":
+            if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "obscure-hang.txt")):
+                hang()
             if args[1] == "-":
                 if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "obscure-fail.txt")):
                     sys.stderr.write("obscure exploded\\n")
@@ -70,7 +77,7 @@ struct FakeRclone {
                 parts = open(mode_file).read().split("\\n", 1)
                 code = int(parts[0])
                 if code == 124:
-                    time.sleep(60)
+                    hang()
                 if code != 0:
                     sys.stderr.write(parts[1] if len(parts) > 1 else "")
                     sys.exit(code)
