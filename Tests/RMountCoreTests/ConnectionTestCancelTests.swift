@@ -210,6 +210,25 @@ final class ConnectionTestCancelTests: DebugTestCase {
         XCTAssertEqual(try Data(contentsOf: f.knownHosts), Data())
     }
 
+    /// The scan must not give up on its own (`-T 5`) before the test's budget does, or the user
+    /// gets "could not read the host key" instead of the timeout message. Mounting keeps `-T 5`.
+    func testOnlyTheTestLetsItsBudgetBoundTheScan() async throws {
+        let dir = try makeTempDir()
+        addDebugTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let args = dir.appendingPathComponent("args.txt")
+        let pidFile = dir.appendingPathComponent("scan.pid")
+        // Like ssh-keyscan against a silent host: gives up after -T seconds with no keys.
+        let f = try make(keyscan: "echo \"$1 $2\" > '\(args.path)'\n"
+            + "echo $$ > '\(pidFile.path)'\n[ \"$2\" -le 5 ] && exit 0\nexec sleep 60")
+        try await timeOut(f, remote: makeRemote(backend: sftpBackend()), draft: sftpDraft, pidFile: pidFile)
+        XCTAssertEqual(try String(contentsOf: args, encoding: .utf8), "-T 600\n")
+
+        let verifier = HostKeyVerifier(knownHostsPath: f.knownHosts.path, prompter: f.prompter,
+                                       keyscanPath: f.dir.appendingPathComponent("fake-keyscan").path)
+        XCTAssertThrowsError(try verifier.inspect(host: "example.com", port: 22))
+        XCTAssertEqual(try String(contentsOf: args, encoding: .utf8), "-T 5\n")
+    }
+
     func testTimeSpentInTheHostKeyDialogDoesNotCount() async throws {
         let f = try make(keyscan: "echo 'example.com ssh-ed25519 "
             + "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'")

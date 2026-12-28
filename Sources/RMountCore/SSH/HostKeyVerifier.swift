@@ -161,10 +161,13 @@ public final class HostKeyVerifier {
 
     nonisolated private func keyscan(host: String, port: Int,
                                      cancellation: CancellationToken?) throws -> [String] {
+        // Mounting gives up on a silent server after 5 s. Under a token ("Test connection") the
+        // caller's time budget decides, so that it can report a timeout: keep these limits far above it.
+        let limited = cancellation == nil
         let r = try ProcessRunner.run(
             executable: URL(fileURLWithPath: keyscanPath),
-            arguments: ["-T", "5", "-p", String(port), "-t", "ed25519,rsa,ecdsa", host],
-            timeout: 30, cancellation: cancellation)
+            arguments: ["-T", limited ? "5" : "600", "-p", String(port), "-t", "ed25519,rsa,ecdsa", host],
+            timeout: limited ? 30 : 600, cancellation: cancellation)
         if r.status != 0 {
             throw HostKeyError.keyscanFailed(stderr: r.stderrString)
         }
