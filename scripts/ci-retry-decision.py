@@ -11,13 +11,13 @@ objects, each with a "jobs" list) and prints one line: `<decision>: <reason>`, w
 
 A job is an infrastructure loss only when it was cancelled AND no step ever started. Any failed job, or a
 cancelled job that already ran steps (a user or a newer commit cancelled it), is not retried.
-Usage: ci-retry-decision.py --attempt N [--max-attempts 20] < jobs.json
+Usage: ci-retry-decision.py --attempt N [--max-attempts 50] < jobs.json
 """
 import argparse
 import json
 import sys
 
-MAX_ATTEMPTS = 20  # GitHub allows at most 50 reruns of one run; stay well below it
+MAX_ATTEMPTS = 50  # GitHub's documented maximum number of reruns of one run
 
 
 def load_jobs(text):

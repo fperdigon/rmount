@@ -44,8 +44,8 @@ class DecisionTests(unittest.TestCase):
 
     def test_attempt_cap(self):
         jobs = [job("a", "cancelled")]
-        self.assertEqual(mod.decide(jobs, 19)[0], "retry")
-        self.assertEqual(mod.decide(jobs, 20)[0], "exhausted")
+        self.assertEqual(mod.decide(jobs, 49)[0], "retry")
+        self.assertEqual(mod.decide(jobs, 50)[0], "exhausted")
         self.assertEqual(mod.decide(jobs, 3, max_attempts=3)[0], "exhausted")
 
     def test_real_failure_beats_exhausted(self):
