@@ -16,7 +16,7 @@ concurrency:
 jobs:
   # GitHub Free allows 5 concurrent macOS jobs (20 in total), so macOS work is gated here, on a cheap
   # ubuntu runner: draft PRs run nothing, docs-only changes run no macOS job. A job skipped by `if:`
-  # counts as passed for the required checks (build-test, app-build); a workflow skipped by
+  # counts as passed for the required checks (build-test, integration); a workflow skipped by
   # `paths-ignore` would stay "pending" and block the merge, so do not use paths-ignore.
   changes:
     if: github.event.pull_request.draft != true
@@ -53,7 +53,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -121,143 +121,8 @@ jobs:
           path: diff-coverage.md
           if-no-files-found: ignore
 
-  # Real Nextcloud (native PHP + SQLite; containers can't run on Apple Silicon runners)
-  # driven through rmount's actual WebDAV backend, rclone and macOS mounts.
-  nextcloud-integration:
-    needs: build-test
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Start Nextcloud
-        run: ./scripts/ci/start-nextcloud.sh
-
-      - name: Nextcloud round-trip tests (NFS and WebDAV mounts)
-        run: |
-          set -o pipefail
-          swift test --filter NextcloudIntegrationTests 2>&1 | tee it.log
-
-      - name: Diagnostics
-        if: failure()
-        run: |
-          tail -n 50 "$RUNNER_TEMP/nextcloud-it/server.log" || true
-          tail -n 50 "$RUNNER_TEMP"/nextcloud-it/data/nextcloud.log || true
-          mount | grep -i -E "rmount|127.0.0.1" || true
-
-      - name: Failure digest
-        if: failure()
-        run: grep -E "error:|failed \(" it.log | grep -v warning | cut -c1-1200 || true
-
-  # SFTP (asyncssh, password + key auth), FTP, S3 and SMB servers on localhost, driven through
-  # rmount's real pipeline with NFS and WebDAV mounts.
-  backends-integration:
-    needs: build-test
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Start SFTP, FTP and S3 servers
-        run: ./scripts/ci/start-backends.sh
-
-      - name: Backend round-trip tests
-        run: |
-          set -o pipefail
-          swift test --filter BackendIntegrationTests 2>&1 | tee it.log
-
-      - name: Diagnostics
-        if: failure()
-        run: |
-          tail -n 40 /tmp/rmount-it/sshd.log || true
-          tail -n 5 /tmp/rmount-it/ftp.log /tmp/rmount-it/s3.log /tmp/rmount-it/smb.log || true
-          tail -n 15 /tmp/rmount-it/samba/log.* 2>/dev/null || true
-          mount | grep -i -E "rmount|127.0.0.1" || true
-
-      - name: Failure digest
-        if: failure()
-        run: grep -E "error:|failed \(" it.log | grep -v warning | cut -c1-1200 || true
-
-  # Azure Blob against Azurite (runs everywhere), then Backblaze B2 / Google Cloud Storage and Google
-  # Drive, which need test-account secrets and skip without them (PRs from forks never get secrets).
-  # One job instead of three: the secret-gated suites are skipped steps most of the time, and a
-  # separate macOS runner for a skipped step only costs a slot. Each suite is still its own step.
-  #   B2 / GCS: RMOUNT_IT_B2_ACCOUNT/_KEY/_BUCKET and RMOUNT_IT_GCS_CREDENTIALS/_BUCKET (optional
-  #   _PROJECT); no emulator exists for B2's native API.
-  #   Google Drive: RMOUNT_IT_GDRIVE_TOKEN (output of `rclone authorize drive`; optionally
-  #   _CLIENT_ID/_CLIENT_SECRET and _FOLDER).
-  # The old MACSH_IT_* secret names still work.
-  cloud-integration:
-    needs: build-test
-    runs-on: macos-15
-    timeout-minutes: 40
-    env:
-      RMOUNT_IT_B2_ACCOUNT: ${{ secrets.RMOUNT_IT_B2_ACCOUNT || secrets.MACSH_IT_B2_ACCOUNT }}
-      RMOUNT_IT_B2_KEY: ${{ secrets.RMOUNT_IT_B2_KEY || secrets.MACSH_IT_B2_KEY }}
-      RMOUNT_IT_B2_BUCKET: ${{ secrets.RMOUNT_IT_B2_BUCKET || secrets.MACSH_IT_B2_BUCKET }}
-      RMOUNT_IT_GCS_CREDENTIALS: ${{ secrets.RMOUNT_IT_GCS_CREDENTIALS || secrets.MACSH_IT_GCS_CREDENTIALS }}
-      RMOUNT_IT_GCS_BUCKET: ${{ secrets.RMOUNT_IT_GCS_BUCKET || secrets.MACSH_IT_GCS_BUCKET }}
-      RMOUNT_IT_GCS_PROJECT: ${{ secrets.RMOUNT_IT_GCS_PROJECT || secrets.MACSH_IT_GCS_PROJECT }}
-      RMOUNT_IT_GDRIVE_TOKEN: ${{ secrets.RMOUNT_IT_GDRIVE_TOKEN || secrets.MACSH_IT_GDRIVE_TOKEN }}
-      RMOUNT_IT_GDRIVE_CLIENT_ID: ${{ secrets.RMOUNT_IT_GDRIVE_CLIENT_ID || secrets.MACSH_IT_GDRIVE_CLIENT_ID }}
-      RMOUNT_IT_GDRIVE_CLIENT_SECRET: ${{ secrets.RMOUNT_IT_GDRIVE_CLIENT_SECRET || secrets.MACSH_IT_GDRIVE_CLIENT_SECRET }}
-      RMOUNT_IT_GDRIVE_FOLDER: ${{ secrets.RMOUNT_IT_GDRIVE_FOLDER || secrets.MACSH_IT_GDRIVE_FOLDER }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Start Azurite
-        run: ./scripts/ci/start-azurite.sh
-
-      - name: Azure round-trip tests (NFS and WebDAV mounts)
-        run: |
-          set -o pipefail
-          swift test --filter AzureIntegrationTests 2>&1 | tee it.log
-
-      - name: Check for test accounts
-        run: |
-          [ -n "$RMOUNT_IT_B2_KEY" ] || echo "::warning::RMOUNT_IT_B2_* secrets not set - Backblaze B2 test skipped"
-          [ -n "$RMOUNT_IT_GCS_CREDENTIALS" ] || echo "::warning::RMOUNT_IT_GCS_* secrets not set - Google Cloud Storage test skipped"
-          [ -n "$RMOUNT_IT_GDRIVE_TOKEN" ] || echo "::warning::RMOUNT_IT_GDRIVE_TOKEN secret not set - Google Drive integration tests are skipped"
-
-      - name: Install rclone
-        if: env.RMOUNT_IT_B2_KEY != '' || env.RMOUNT_IT_GCS_CREDENTIALS != '' || env.RMOUNT_IT_GDRIVE_TOKEN != ''
-        run: brew install rclone
-
-      - name: B2 and GCS round-trip tests
-        if: env.RMOUNT_IT_B2_KEY != '' || env.RMOUNT_IT_GCS_CREDENTIALS != ''
-        run: swift test --filter NativeCloudAccountTests
-
-      - name: Google Drive round-trip and token refresh tests
-        if: env.RMOUNT_IT_GDRIVE_TOKEN != ''
-        run: swift test --filter GoogleDriveIntegrationTests
-
-      - name: Diagnostics
-        if: failure()
-        run: |
-          tail -n 30 /tmp/rmount-azurite/azurite.log || true
-          mount | grep -i -E "rmount|127.0.0.1" || true
-
-      - name: Failure digest
-        if: failure()
-        run: grep -E "error:|failed \(" it.log | grep -v warning | cut -c1-1200 || true
-
-  # Compiles the SwiftUI app (rmount-lite shares all sources with rmount). The package tests do
-  # not build App/, so without this a broken view only shows up in the post-merge release run.
-  app-build:
-    needs: build-test
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
+      # Compiles the SwiftUI app (rmount-lite shares all sources with rmount). The package tests do
+      # not build App/, so without this a broken view only shows up in the post-merge release run.
       - name: Install xcodegen
         run: brew install xcodegen
 
@@ -271,3 +136,114 @@ jobs:
             -derivedDataPath App/build CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO build 2>&1 | tee xcodebuild.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
           grep -q "BUILD SUCCEEDED" xcodebuild.log
+
+  # All integration suites share one job, so a CI run holds only one macOS slot at a time; add new
+  # suites as steps here. Each suite runs even if an earlier one failed.
+  #   Nextcloud: real server (native PHP + SQLite; containers can't run on Apple Silicon runners)
+  #   driven through rmount's WebDAV backend, rclone and macOS mounts.
+  #   Backends: SFTP (asyncssh, password + key auth), FTP, S3 and SMB servers on localhost, with NFS
+  #   and WebDAV mounts.
+  #   Azure Blob: against Azurite.
+  #   B2 / GCS and Google Drive need test-account secrets and skip without them (PRs from forks never
+  #   get secrets). B2 / GCS: RMOUNT_IT_B2_ACCOUNT/_KEY/_BUCKET and RMOUNT_IT_GCS_CREDENTIALS/_BUCKET
+  #   (optional _PROJECT); no emulator exists for B2's native API. Google Drive: RMOUNT_IT_GDRIVE_TOKEN
+  #   (output of `rclone authorize drive`; optionally _CLIENT_ID/_CLIENT_SECRET and _FOLDER).
+  #   The old MACSH_IT_* secret names still work.
+  # This job downloads and runs third-party servers: keep secrets on the test steps that need them,
+  # never in job-level env (only the booleans below).
+  integration:
+    needs: build-test
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      HAS_B2: ${{ (secrets.RMOUNT_IT_B2_KEY || secrets.MACSH_IT_B2_KEY) != '' }}
+      HAS_GCS: ${{ (secrets.RMOUNT_IT_GCS_CREDENTIALS || secrets.MACSH_IT_GCS_CREDENTIALS) != '' }}
+      HAS_GDRIVE: ${{ (secrets.RMOUNT_IT_GDRIVE_TOKEN || secrets.MACSH_IT_GDRIVE_TOKEN) != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Start Nextcloud
+        id: nextcloud
+        if: ${{ !cancelled() }}
+        run: ./scripts/ci/start-nextcloud.sh
+
+      - name: Nextcloud round-trip tests (NFS and WebDAV mounts)
+        if: ${{ !cancelled() && steps.nextcloud.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          swift test --filter NextcloudIntegrationTests 2>&1 | tee it-nextcloud.log
+
+      - name: Start SFTP, FTP and S3 servers
+        id: backends
+        if: ${{ !cancelled() }}
+        run: ./scripts/ci/start-backends.sh
+
+      - name: Backend round-trip tests
+        if: ${{ !cancelled() && steps.backends.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          swift test --filter BackendIntegrationTests 2>&1 | tee it-backends.log
+
+      - name: Start Azurite
+        id: azurite
+        if: ${{ !cancelled() }}
+        run: ./scripts/ci/start-azurite.sh
+
+      - name: Azure round-trip tests (NFS and WebDAV mounts)
+        if: ${{ !cancelled() && steps.azurite.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          swift test --filter AzureIntegrationTests 2>&1 | tee it-azure.log
+
+      - name: Check for test accounts
+        if: ${{ !cancelled() }}
+        run: |
+          [ "$HAS_B2" = "true" ] || echo "::warning::RMOUNT_IT_B2_* secrets not set - Backblaze B2 test skipped"
+          [ "$HAS_GCS" = "true" ] || echo "::warning::RMOUNT_IT_GCS_* secrets not set - Google Cloud Storage test skipped"
+          [ "$HAS_GDRIVE" = "true" ] || echo "::warning::RMOUNT_IT_GDRIVE_TOKEN secret not set - Google Drive integration tests are skipped"
+
+      - name: Install rclone
+        if: ${{ !cancelled() && (env.HAS_B2 == 'true' || env.HAS_GCS == 'true' || env.HAS_GDRIVE == 'true') }}
+        run: command -v rclone >/dev/null || brew install rclone
+
+      - name: B2 and GCS round-trip tests
+        if: ${{ !cancelled() && (env.HAS_B2 == 'true' || env.HAS_GCS == 'true') }}
+        env:
+          RMOUNT_IT_B2_ACCOUNT: ${{ secrets.RMOUNT_IT_B2_ACCOUNT || secrets.MACSH_IT_B2_ACCOUNT }}
+          RMOUNT_IT_B2_KEY: ${{ secrets.RMOUNT_IT_B2_KEY || secrets.MACSH_IT_B2_KEY }}
+          RMOUNT_IT_B2_BUCKET: ${{ secrets.RMOUNT_IT_B2_BUCKET || secrets.MACSH_IT_B2_BUCKET }}
+          RMOUNT_IT_GCS_CREDENTIALS: ${{ secrets.RMOUNT_IT_GCS_CREDENTIALS || secrets.MACSH_IT_GCS_CREDENTIALS }}
+          RMOUNT_IT_GCS_BUCKET: ${{ secrets.RMOUNT_IT_GCS_BUCKET || secrets.MACSH_IT_GCS_BUCKET }}
+          RMOUNT_IT_GCS_PROJECT: ${{ secrets.RMOUNT_IT_GCS_PROJECT || secrets.MACSH_IT_GCS_PROJECT }}
+        run: swift test --filter NativeCloudAccountTests
+
+      - name: Google Drive round-trip and token refresh tests
+        if: ${{ !cancelled() && env.HAS_GDRIVE == 'true' }}
+        env:
+          RMOUNT_IT_GDRIVE_TOKEN: ${{ secrets.RMOUNT_IT_GDRIVE_TOKEN || secrets.MACSH_IT_GDRIVE_TOKEN }}
+          RMOUNT_IT_GDRIVE_CLIENT_ID: ${{ secrets.RMOUNT_IT_GDRIVE_CLIENT_ID || secrets.MACSH_IT_GDRIVE_CLIENT_ID }}
+          RMOUNT_IT_GDRIVE_CLIENT_SECRET: ${{ secrets.RMOUNT_IT_GDRIVE_CLIENT_SECRET || secrets.MACSH_IT_GDRIVE_CLIENT_SECRET }}
+          RMOUNT_IT_GDRIVE_FOLDER: ${{ secrets.RMOUNT_IT_GDRIVE_FOLDER || secrets.MACSH_IT_GDRIVE_FOLDER }}
+        run: swift test --filter GoogleDriveIntegrationTests
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          tail -n 50 "$RUNNER_TEMP/nextcloud-it/server.log" || true
+          tail -n 50 "$RUNNER_TEMP"/nextcloud-it/data/nextcloud.log || true
+          tail -n 40 /tmp/rmount-it/sshd.log || true
+          tail -n 5 /tmp/rmount-it/ftp.log /tmp/rmount-it/s3.log /tmp/rmount-it/smb.log || true
+          tail -n 15 /tmp/rmount-it/samba/log.* 2>/dev/null || true
+          tail -n 30 /tmp/rmount-azurite/azurite.log || true
+          mount | grep -i -E "rmount|127.0.0.1" || true
+
+      - name: Failure digest
+        if: failure()
+        run: |
+          for log in it-nextcloud.log it-backends.log it-azure.log; do
+            [ -f "$log" ] || continue
+            echo "== $log =="
+            grep -E "error:|failed \(" "$log" | grep -v warning | cut -c1-1200 || true
+          done
