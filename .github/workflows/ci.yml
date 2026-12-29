@@ -52,7 +52,7 @@ jobs:
   build-test:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -153,7 +153,7 @@ jobs:
   # never in job-level env (only the booleans below).
   integration:
     needs: build-test
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       HAS_B2: ${{ (secrets.RMOUNT_IT_B2_KEY || secrets.MACSH_IT_B2_KEY) != '' }}
