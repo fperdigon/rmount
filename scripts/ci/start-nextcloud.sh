@@ -10,7 +10,13 @@ ADMIN_PASS="$(openssl rand -hex 12)"
 DIR="${NEXTCLOUD_DIR:-$RUNNER_TEMP/nextcloud-it}"
 mkdir -p "$DIR"
 
-command -v php >/dev/null || brew install php
+# Pinned: a Nextcloud release refuses PHP versions newer than it knows (Homebrew's `php` moved to
+# 8.6 before Nextcloud supported it). Raise it when the latest Nextcloud drops 8.5.
+PHP_FORMULA="php@8.5"
+brew list --versions "$PHP_FORMULA" >/dev/null 2>&1 || brew install "$PHP_FORMULA"
+PATH="$(brew --prefix "$PHP_FORMULA")/bin:$PATH"     # keg-only, so not linked
+export PATH
+php --version | head -1
 command -v rclone >/dev/null || brew install rclone
 
 curl -fsSL https://download.nextcloud.com/server/releases/latest.tar.bz2 -o "$DIR/nextcloud.tar.bz2"
