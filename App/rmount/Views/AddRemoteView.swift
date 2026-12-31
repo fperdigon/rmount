@@ -57,7 +57,8 @@ struct AddRemoteView: View {
     @State private var readOnly: Bool
     @State private var autoTransfers: Bool
     @State private var bandwidth: String
-    @State private var testing = false
+    @State private var testTask: Task<Void, Never>?
+    private var testing: Bool { testTask != nil }
     @State private var testResult: ConnectionTestResult?
 
     init(manager: SessionManager, prefs: UserPreferences, editing: Remote? = nil) {
@@ -165,6 +166,8 @@ struct AddRemoteView: View {
         }
         .frame(width: 560, height: 620)
         .background(Color(nsColor: .windowBackgroundColor))
+        .background(WindowCloseObserver { cancelTest() })
+        .onDisappear { cancelTest() }
     }
 
     private var header: some View {
@@ -212,8 +215,7 @@ struct AddRemoteView: View {
                     .lineLimit(2)
             }
             Spacer()
-            Button("Test connection") { testConnection() }
-                .disabled(testing)
+            Button(testing ? "Cancel test" : "Test connection") { testing ? cancelTest() : testConnection() }
             Button("Cancel") { dismiss() }
                 .keyboardShortcut(.cancelAction)
             Button(isEditing ? "Save changes" : "Save") { save() }
@@ -269,11 +271,18 @@ struct AddRemoteView: View {
     private func testConnection() {
         testResult = nil
         guard let (remote, draft) = currentRemote() else { return }
-        testing = true
-        Task { @MainActor in
-            testResult = await manager.testConnection(remote, draft: draft)
-            testing = false
+        testTask = Task { @MainActor in
+            let result = await manager.testConnection(remote, draft: draft)
+            // A cancelled test must not report, nor overwrite a newer one.
+            guard !Task.isCancelled else { return }
+            testResult = result
+            testTask = nil
         }
+    }
+
+    private func cancelTest() {
+        testTask?.cancel()
+        testTask = nil
     }
 
     private func save() {

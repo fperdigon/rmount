@@ -24,6 +24,9 @@ public enum ProcessRunner {
     ///   - timeout: seconds before SIGTERM; `nil` waits forever.
     ///   - killGrace: seconds between SIGTERM and SIGKILL.
     ///   - onStart: called with the running process (e.g. to allow cancelling it).
+    ///   - cancellation: cancelling it stops the child like a timeout does (SIGTERM, then SIGKILL)
+    ///     and `run` throws `CancellationError` once the child is reaped. A token cancelled before
+    ///     the call starts no process.
     public static func run(
         executable: URL,
         arguments: [String] = [],
@@ -32,7 +35,8 @@ public enum ProcessRunner {
         stdin: Data? = nil,
         timeout: TimeInterval? = 30,
         killGrace: TimeInterval = 2,
-        onStart: ((Process) -> Void)? = nil
+        onStart: ((Process) -> Void)? = nil,
+        cancellation: CancellationToken? = nil
     ) throws -> ProcessResult {
         let p = Process()
         p.executableURL = executable
@@ -45,9 +49,17 @@ public enum ProcessRunner {
         if let inPipe { p.standardInput = inPipe }
 
         // Wait on a semaphore, not waitUntilExit(), which can miss its wakeup.
-        let exited = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in exited.signal() }
+        // `wake` ends the first wait: either the child exited or the caller cancelled.
+        let exited = DispatchSemaphore(value: 0), wake = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in
+            exited.signal()
+            wake.signal()
+        }
+        try cancellation?.throwIfCancelled()
         try p.run()
+        // Fires at once if the token was cancelled since the check above.
+        let cancelHandler = cancellation?.onCancel { wake.signal() }
+        defer { if let cancelHandler { cancellation?.removeHandler(cancelHandler) } }
         // Our copy of the write ends must not stay open, or EOF never arrives.
         try? out.fileHandleForWriting.close()
         if !mergeStderr { try? err.fileHandleForWriting.close() }
@@ -76,8 +88,9 @@ public enum ProcessRunner {
 
         var timedOut = false
         let deadline: DispatchTime = timeout.map { .now() + $0 } ?? .distantFuture
-        if exited.wait(timeout: deadline) == .timedOut {
-            timedOut = true
+        let expired = wake.wait(timeout: deadline) == .timedOut
+        if expired || exited.wait(timeout: .now()) == .timedOut {
+            timedOut = expired
             p.terminate()
             if exited.wait(timeout: .now() + killGrace) == .timedOut {
                 kill(p.processIdentifier, SIGKILL)
@@ -90,6 +103,7 @@ public enum ProcessRunner {
             if !mergeStderr { try? err.fileHandleForReading.close() }
             _ = readers.wait(timeout: .now() + 1)
         }
+        try cancellation?.throwIfCancelled()
         let status = p.isRunning ? SIGKILL : p.terminationStatus
         return ProcessResult(status: status, stdout: box.out, stderr: box.err, timedOut: timedOut)
     }

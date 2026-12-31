@@ -438,8 +438,10 @@ public final class SessionManager: ObservableObject {
     /// Turns a remote and its secrets (from `draft` first, then the Keychain) into rclone
     /// config text, environment overrides and the path to serve. Shared by mount and
     /// "Test connection" so both exercise exactly the same inputs.
-    /// "Test connection" so both exercise exactly the same inputs.
-    private func prepareRclone(for remote: Remote, draft: DraftSecrets?) async throws -> PreparedRclone {
+    /// `budget` (the test only) limits and cancels the helper processes; Keychain reads and the
+    /// host-key dialog are outside it.
+    private func prepareRclone(for remote: Remote, draft: DraftSecrets?,
+                               budget: TimeBudget? = nil) async throws -> PreparedRclone {
         let rcloneBinary = self.rcloneBinary
         var ephemeralKeyURL: URL? = nil
         var envOverrides: [String: String] = [:]
@@ -451,6 +453,15 @@ public final class SessionManager: ObservableObject {
         func stored(_ kind: SecretKind, draft value: String? = nil) async throws -> String? {
             if let value, !value.isEmpty { return value }
             return try await Self.offMain { try keychain.get(remoteID: remoteID, kind: kind) }
+        }
+
+        /// A blocking helper process, off the main actor and inside the budget if there is one.
+        func helper<T>(_ work: @escaping (CancellationToken?) throws -> T) async throws -> T {
+            if let budget { return try await budget.offMain { try work($0) } }
+            return try await Self.offMain { try work(nil) }
+        }
+        func obscured(_ plaintext: String) async throws -> String {
+            try await helper { try RcloneProcess.obscure(plaintext: plaintext, binary: rcloneBinary, cancellation: $0) }
         }
 
         do {
@@ -482,15 +493,17 @@ public final class SessionManager: ObservableObject {
                     // Without this, passphrase-protected keys fail with
                     // "ssh: this private key is passphrase protected".
                     envOverrides[RcloneConfigBuilder.keyPassphraseEnvVar] =
-                        try await Self.offMain { try RcloneProcess.obscure(plaintext: pp, binary: rcloneBinary) }
+                        try await obscured(pp)
                 }
                 if sftp.authKind == .password, let p = password {
                     envOverrides[RcloneConfigBuilder.passwordEnvVar(remoteID: remote.id)] =
-                        try await Self.offMain { try RcloneProcess.obscure(plaintext: p, binary: rcloneBinary) }
+                        try await obscured(p)
                 }
                 if let verifier = hostKeyVerifier {
                     let host = sftp.host, port = sftp.port
-                    let inspection = try await Self.offMain { try verifier.inspect(host: host, port: port) }
+                    let inspection = try await helper { try verifier.inspect(host: host, port: port, cancellation: $0) }
+                    // No dialog and no known_hosts change once the test is cancelled or out of time.
+                    try budget?.token.throwIfCancelled()
                     try verifier.resolve(inspection)     // dialog + known_hosts on the main actor
                 } else if !allowMissingHostKeyVerifier {
                     // Never run SFTP without known_hosts checking.
@@ -513,7 +526,7 @@ public final class SessionManager: ObservableObject {
                 }
                 bundle.ftp = FTPSecrets(password: password)
                 envOverrides[RcloneConfigBuilder.passwordEnvVar(remoteID: remote.id)] =
-                    try await Self.offMain { try RcloneProcess.obscure(plaintext: password, binary: rcloneBinary) }
+                    try await obscured(password)
                 remotePath = ftp.remotePath
 
             case .rclone(let cfg):
@@ -525,7 +538,7 @@ public final class SessionManager: ObservableObject {
                     bundle.options[opt.name] = value
                     var envValue = value
                     if opt.obscure {
-                        envValue = try await Self.offMain { try RcloneProcess.obscure(plaintext: value, binary: rcloneBinary) }
+                        envValue = try await obscured(value)
                     }
                     envOverrides[RcloneConfigBuilder.optionEnvVar(opt.name)] = envValue
                 }
@@ -547,14 +560,39 @@ public final class SessionManager: ObservableObject {
 
     /// "Test connection": lists the remote with the form's (unsaved) values and reports a
     /// readable result. Nothing is stored or mounted.
-    public func testConnection(_ remote: Remote, draft: DraftSecrets = DraftSecrets()) async -> ConnectionTestResult {
+    ///
+    /// Cancelling the calling task stops the running helper process and returns a `cancelled`
+    /// result. `timeout` bounds the machine work as a whole (host-key scan, rclone helpers and
+    /// listing), not the time the user takes to answer a host-key or Keychain prompt.
+    public func testConnection(_ remote: Remote, draft: DraftSecrets = DraftSecrets(),
+                               timeout: TimeInterval = 10) async -> ConnectionTestResult {
+        let budget = TimeBudget(seconds: timeout)
+        let result = await withTaskCancellationHandler {
+            await runConnectionTest(remote, draft: draft, budget: budget)
+        } onCancel: {
+            budget.token.cancel(.cancelled)
+        }
+        switch budget.token.reason {
+        case .cancelled:
+            return .cancelledByUser
+        case .timedOut where !result.ok:
+            return .failure("Timed out after \(String(format: "%g", timeout)) seconds: "
+                + "the server did not answer. Check the host, port and network.")
+        default:
+            return result
+        }
+    }
+
+    private func runConnectionTest(_ remote: Remote, draft: DraftSecrets,
+                                   budget: TimeBudget) async -> ConnectionTestResult {
         let binary = rcloneBinary
         do {
-            let prepared = try await prepareRclone(for: remote, draft: draft)
+            let prepared = try await prepareRclone(for: remote, draft: draft, budget: budget)
             defer { if let url = prepared.ephemeralKeyURL { try? FileManager.default.removeItem(at: url) } }
-            return try await Self.offMain {
+            return try await budget.offMain { token in
                 ConnectionTester.run(binary: binary, configText: prepared.configText,
-                                     remotePath: prepared.remotePath, env: prepared.envOverrides)
+                                     remotePath: prepared.remotePath, env: prepared.envOverrides,
+                                     cancellation: token)
             }
         } catch {
             let reason = (error as? LocalizedError)?.errorDescription ?? String(describing: error)

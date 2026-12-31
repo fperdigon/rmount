@@ -5,12 +5,17 @@ public struct ConnectionTestResult: Equatable {
     public let message: String
     /// rclone's own last lines of output for a failure, for diagnostics ("" otherwise).
     public let detail: String
+    /// The user stopped the test: neither a success nor a failure to report.
+    public let cancelled: Bool
 
-    public init(ok: Bool, message: String, detail: String = "") {
+    public init(ok: Bool, message: String, detail: String = "", cancelled: Bool = false) {
         self.ok = ok
         self.message = message
         self.detail = detail
+        self.cancelled = cancelled
     }
+
+    public static let cancelledByUser = ConnectionTestResult(ok: false, message: "Test cancelled.", cancelled: true)
 
     public static func success(_ message: String) -> ConnectionTestResult { .init(ok: true, message: message) }
     public static func failure(_ message: String, detail: String = "") -> ConnectionTestResult {
@@ -24,7 +29,7 @@ public enum ConnectionTester {
     /// Runs `rclone lsf` against `r:<remotePath>` using a throw-away config.
     public static func run(
         binary: URL, configText: String, remotePath: String, env: [String: String],
-        timeout: TimeInterval = 30
+        timeout: TimeInterval = 30, cancellation: CancellationToken? = nil
     ) -> ConnectionTestResult {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("rmount-test-\(UUID().uuidString)", isDirectory: true)
@@ -49,7 +54,10 @@ public enum ConnectionTester {
                     "--contimeout", "15s", "--timeout", "20s", "--retries", "1", "--low-level-retries", "1",
                 ],
                 environment: environment,
-                timeout: timeout)
+                timeout: timeout,
+                cancellation: cancellation)
+        } catch is CancellationError {
+            return .cancelledByUser
         } catch { return .failure("Could not start rclone: \(error.localizedDescription)") }
 
         if result.timedOut { return .failure("The server did not answer in time — check host, port and network.") }

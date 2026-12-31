@@ -122,7 +122,8 @@ enum IntegrationHarness {
 extension IntegrationHarness {
     /// "Test connection" against a real server, with the secrets as typed in the form.
     static func connectionTest(
-        _ test: XCTestCase, backend: Backend, draft: SessionManager.DraftSecrets
+        _ test: XCTestCase, backend: Backend, draft: SessionManager.DraftSecrets,
+        timeout: TimeInterval = 60
     ) async throws -> ConnectionTestResult {
         let dir = try makeTempDir()
         test.addDebugTeardownBlock { try? FileManager.default.removeItem(at: dir) }
@@ -134,6 +135,6 @@ extension IntegrationHarness {
         manager.allowMissingHostKeyVerifier = true
         let remote = Remote(id: UUID(), name: "rmount-it-test", backend: backend,
                             mountProtocol: .webdav, autoMount: false)
-        return await manager.testConnection(remote, draft: draft)
+        return await manager.testConnection(remote, draft: draft, timeout: timeout)
     }
 }

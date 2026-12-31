@@ -164,9 +164,11 @@ public final class RcloneProcess {
     /// the obscured form (the same one used in config files); passing plaintext makes rclone fail
     /// with "input too short when revealing password". Throws if rclone fails or prints nothing.
     /// rclone reads only the first line of stdin, so a secret containing a newline is truncated.
-    public static func obscure(plaintext: String, binary: URL) throws -> String {
+    public static func obscure(plaintext: String, binary: URL,
+                               cancellation: CancellationToken? = nil) throws -> String {
         let r = try ProcessRunner.run(
-            executable: binary, arguments: ["obscure", "-"], stdin: Data((plaintext + "\n").utf8), timeout: 30)
+            executable: binary, arguments: ["obscure", "-"], stdin: Data((plaintext + "\n").utf8), timeout: 30,
+            cancellation: cancellation)
         let result = r.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard r.status == 0, !result.isEmpty else {
             throw ObscureError.failed(r.stderrString.trimmingCharacters(in: .whitespacesAndNewlines))
