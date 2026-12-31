@@ -16,7 +16,7 @@ concurrency:
 jobs:
   # GitHub Free allows 5 concurrent macOS jobs (20 in total), so macOS work is gated here, on a cheap
   # ubuntu runner: draft PRs run nothing, docs-only changes run no macOS job. A job skipped by `if:`
-  # counts as passed for the required checks (build-test, integration); a workflow skipped by
+  # counts as passed for the required checks (build-test); a workflow skipped by
   # `paths-ignore` would stay "pending" and block the merge, so do not use paths-ignore.
   changes:
     if: github.event.pull_request.draft != true
@@ -53,7 +53,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 90
+    env:
+      HAS_B2: ${{ (secrets.RMOUNT_IT_B2_KEY || secrets.MACSH_IT_B2_KEY) != '' }}
+      HAS_GCS: ${{ (secrets.RMOUNT_IT_GCS_CREDENTIALS || secrets.MACSH_IT_GCS_CREDENTIALS) != '' }}
+      HAS_GDRIVE: ${{ (secrets.RMOUNT_IT_GDRIVE_TOKEN || secrets.MACSH_IT_GDRIVE_TOKEN) != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -67,12 +71,15 @@ jobs:
         run: swift build
 
       - name: Script tests (bench-mount, verify-dmg, release and cask scripts)
+        if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts/tests -v
 
       - name: Test with coverage
+        if: ${{ !cancelled() }}
         run: swift test --enable-code-coverage
 
       - name: Coverage report
+        if: ${{ !cancelled() }}
         run: |
           PROFDATA="$(swift test --show-codecov-path | xargs dirname)/default.profdata"
           BUNDLE="$(find .build -name 'RMountCorePackageTests.xctest' -maxdepth 6 | head -1)"
@@ -87,6 +94,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
         with:
           name: coverage-report
           path: coverage.txt
@@ -94,7 +102,7 @@ jobs:
       # Rule: in a PR, at least 80% of the changed lines under Sources/ must be covered by the
       # unit tests above. UI code in App/ is not part of the package, so keep logic in RMountCore.
       - name: New-code coverage gate (>= 80%)
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         run: |
           PROFDATA="$(swift test --show-codecov-path | xargs dirname)/default.profdata"
           BUNDLE="$(find .build -name 'RMountCorePackageTests.xctest' -maxdepth 6 | head -1)"
@@ -115,7 +123,7 @@ jobs:
           exit $status
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.event_name == 'pull_request' && always()
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         with:
           name: diff-coverage
           path: diff-coverage.md
@@ -124,12 +132,15 @@ jobs:
       # Compiles the SwiftUI app (rmount-lite shares all sources with rmount). The package tests do
       # not build App/, so without this a broken view only shows up in the post-merge release run.
       - name: Install xcodegen
+        if: ${{ !cancelled() }}
         run: brew install xcodegen
 
       - name: Generate the Xcode project
+        if: ${{ !cancelled() }}
         run: cd App && xcodegen generate
 
       - name: Build the app (unsigned)
+        if: ${{ !cancelled() }}
         run: |
           set -o pipefail
           xcodebuild -project App/rmount.xcodeproj -scheme rmount-lite -configuration Debug \
@@ -137,33 +148,21 @@ jobs:
             CODE_SIGNING_REQUIRED=NO build 2>&1 | tee xcodebuild.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
           grep -q "BUILD SUCCEEDED" xcodebuild.log
 
-  # All integration suites share one job, so a CI run holds only one macOS slot at a time; add new
-  # suites as steps here. Each suite runs even if an earlier one failed.
-  #   Nextcloud: real server (native PHP + SQLite; containers can't run on Apple Silicon runners)
-  #   driven through rmount's WebDAV backend, rclone and macOS mounts.
-  #   Backends: SFTP (asyncssh, password + key auth), FTP, S3 and SMB servers on localhost, with NFS
-  #   and WebDAV mounts.
-  #   Azure Blob: against Azurite.
-  #   B2 / GCS and Google Drive need test-account secrets and skip without them (PRs from forks never
-  #   get secrets). B2 / GCS: RMOUNT_IT_B2_ACCOUNT/_KEY/_BUCKET and RMOUNT_IT_GCS_CREDENTIALS/_BUCKET
-  #   (optional _PROJECT); no emulator exists for B2's native API. Google Drive: RMOUNT_IT_GDRIVE_TOKEN
-  #   (output of `rclone authorize drive`; optionally _CLIENT_ID/_CLIENT_SECRET and _FOLDER).
-  #   The old MACSH_IT_* secret names still work.
-  # This job downloads and runs third-party servers: keep secrets on the test steps that need them,
-  # never in job-level env (only the booleans below).
-  integration:
-    needs: build-test
-    runs-on: macos-26
-    timeout-minutes: 45
-    env:
-      HAS_B2: ${{ (secrets.RMOUNT_IT_B2_KEY || secrets.MACSH_IT_B2_KEY) != '' }}
-      HAS_GCS: ${{ (secrets.RMOUNT_IT_GCS_CREDENTIALS || secrets.MACSH_IT_GCS_CREDENTIALS) != '' }}
-      HAS_GDRIVE: ${{ (secrets.RMOUNT_IT_GDRIVE_TOKEN || secrets.MACSH_IT_GDRIVE_TOKEN) != '' }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
+      # Integration suites (below) run in this same job, so a CI run holds only one macOS slot and waits
+      # for a runner once; add new suites as steps here. Every step after the build runs even if an earlier
+      # one failed (one run shows everything); the job still ends red when any step failed.
+      #   Nextcloud: real server (native PHP + SQLite; containers can't run on Apple Silicon runners)
+      #   driven through rmount's WebDAV backend, rclone and macOS mounts.
+      #   Backends: SFTP (asyncssh, password + key auth), FTP, S3 and SMB servers on localhost, with NFS
+      #   and WebDAV mounts.
+      #   Azure Blob: against Azurite.
+      #   B2 / GCS and Google Drive need test-account secrets and skip without them (PRs from forks never
+      #   get secrets). B2 / GCS: RMOUNT_IT_B2_ACCOUNT/_KEY/_BUCKET and RMOUNT_IT_GCS_CREDENTIALS/_BUCKET
+      #   (optional _PROJECT); no emulator exists for B2's native API. Google Drive: RMOUNT_IT_GDRIVE_TOKEN
+      #   (output of `rclone authorize drive`; optionally _CLIENT_ID/_CLIENT_SECRET and _FOLDER).
+      #   The old MACSH_IT_* secret names still work.
+      # This job downloads and runs third-party servers: keep secrets on the test steps that need them,
+      # never in job-level env (only the HAS_* booleans at the top of the job).
       - name: Start Nextcloud
         id: nextcloud
         if: ${{ !cancelled() }}

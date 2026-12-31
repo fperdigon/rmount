@@ -93,9 +93,9 @@ environment without macOS, open a PR and let CI be the judge.
   `--repo fperdigon/rmount` (and `--base`/`--head`) to `gh pr create`, `gh pr view`, `gh pr merge`, and check the URL it
   prints. A PR opened upstream by mistake must be closed at once with a short apology.
 - CI limits (GitHub Free): 5 concurrent macOS jobs, 20 jobs in all. Draft PRs run no macOS jobs and docs-only
-  changes skip them; each full run is 2 sequential macOS jobs (`build-test`, which also compiles the app, then
-  `integration`), so one run holds one macOS slot at a time. New integration suites go as steps in the `integration`
-  job, not as new macOS jobs. Agents opening several PRs open them as drafts, combine work for testing on one
+  changes skip them; each full run is ONE macOS job, `build-test`
+  (build, tests, coverage, app compile, then all integration suites as steps), so a PR waits for a runner once and
+  holds one macOS slot. New integration suites go as steps in `build-test`, not as new macOS jobs. Agents opening several PRs open them as drafts, combine work for testing on one
   integration branch/PR, and mark PRs ready one or two at a time; never start more than ~4 full CI runs at once,
   which leaves a slot free. If GitHub-hosted macOS runners are unavailable, say so and ask the maintainer (no local
   runners are set up).
