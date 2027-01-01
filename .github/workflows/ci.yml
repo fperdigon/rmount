@@ -49,10 +49,53 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # Runner choice for build-test. The maintainer's self-hosted macOS runner (a disposable VM, label
+  # macos-rmount) is used while its host orchestrator keeps the repository variable
+  # RMOUNT_RUNNER_HEARTBEAT (ISO-8601 UTC) fresh (written every 60 s; stale after 180 s); otherwise the job
+  # falls back to the GitHub-hosted macos-26. The job keeps the name `build-test` because branch protection
+  # requires that check, and it runs once: this job only picks the label, it is not a second build.
+  # A fork PR must NEVER get the self-hosted label. The real security gates are the repository setting
+  # "Require approval for all external contributors", the disposable VM and its network isolation. A fork PR
+  # can edit this workflow file, so the conditional below is defence in depth only, not a gate.
+  pick-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      labels: ${{ steps.pick.outputs.labels }}
+    steps:
+      - name: Pick the runner labels
+        id: pick
+        env:
+          HEARTBEAT: ${{ vars.RMOUNT_RUNNER_HEARTBEAT }}
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          labels='"macos-26"'
+          trusted=false
+          case "$EVENT" in
+            push|workflow_dispatch) trusted=true ;;
+            pull_request) [ "$HEAD_REPO" = "$THIS_REPO" ] && trusted=true ;;
+          esac
+          if [ "$trusted" = true ] && [ -n "$HEARTBEAT" ]; then
+            if beat=$(date -u -d "$HEARTBEAT" +%s 2>/dev/null); then
+              age=$(( $(date -u +%s) - beat ))
+              echo "Runner heartbeat is ${age}s old"
+              if [ "$age" -ge -30 ] && [ "$age" -lt 180 ]; then
+                labels='["self-hosted","macos-rmount"]'
+              fi
+            else
+              echo "Heartbeat is not a valid date; using the hosted runner"
+            fi
+          fi
+          echo "Runner labels: $labels"
+          echo "labels=$labels" >> "$GITHUB_OUTPUT"
+
   build-test:
-    needs: changes
+    # `changes` is skipped for draft PRs; a job that needs a skipped job is skipped too, which is wanted.
+    needs: [changes, pick-runner]
     if: needs.changes.outputs.code == 'true'
-    runs-on: macos-26
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.labels) }}
     timeout-minutes: 90
     env:
       HAS_B2: ${{ (secrets.RMOUNT_IT_B2_KEY || secrets.MACSH_IT_B2_KEY) != '' }}
@@ -63,6 +106,21 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0       # the new-code coverage gate diffs against the base branch
+
+      # The self-hosted VM has Xcode, Homebrew (php@8.5 rclone samba xcodegen node), Python 3.9 and no direct
+      # internet: only an HTTP(S) proxy (http_proxy/https_proxy). Local test servers must not go through it,
+      # and brew must not update or clean up. Hosted runners are left exactly as they are.
+      - name: Tune the environment for the self-hosted VM
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          {
+            echo "NO_PROXY=127.0.0.1,localhost,::1,${NO_PROXY:-}"
+            echo "no_proxy=127.0.0.1,localhost,::1,${no_proxy:-}"
+            echo "HOMEBREW_NO_AUTO_UPDATE=1"
+            echo "HOMEBREW_NO_INSTALL_CLEANUP=1"
+            echo "HOMEBREW_NO_ENV_HINTS=1"
+            echo "HOMEBREW_NO_INSTALL_UPGRADE=1"
+          } >> "$GITHUB_ENV"
 
       - name: Swift version
         run: swift --version
@@ -133,7 +191,7 @@ jobs:
       # not build App/, so without this a broken view only shows up in the post-merge release run.
       - name: Install xcodegen
         if: ${{ !cancelled() }}
-        run: brew install xcodegen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
 
       - name: Generate the Xcode project
         if: ${{ !cancelled() }}
