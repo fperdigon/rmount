@@ -102,6 +102,10 @@ environment without macOS, open a PR and let CI be the judge.
   variable `RMOUNT_RUNNER_HEARTBEAT` is under 180 s old, and on `macos-26` otherwise (`pick-runner` job in `ci.yml`);
   fork PRs never get the self-hosted label. The self-hosted VM reaches the internet only through an HTTP(S) proxy, so
   CI steps must not need raw TCP, ssh git remotes or direct DNS.
+  `release.yml` (`build` and `publish`) uses a second class, label `macos-rmount-release`, a disposable clone of a
+  separate SIP-on image, while `RMOUNT_RUNNER_RELEASE_HEARTBEAT` is fresh and only for a push to `main`, a `v*` tag or a
+  manual run on one of them (`pick-runner` in `release.yml`); everything else uses `macos-26`. The image carries the `gh`
+  binary (no credentials; `GITHUB_TOKEN` comes from the job); never echo `GITHUB_TOKEN` or `HOMEBREW_TAP_TOKEN`.
 - Stacked PRs: base a PR on the branch it depends on (`--base <branch>`); GitHub retargets it to `main` when that
   branch merges. Merge them in order.
 - Do not commit `AGENTS.md` edits that are not yours: stage files by name (`git add <paths>`), never `git add -A`.

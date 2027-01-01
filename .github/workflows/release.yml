@@ -20,10 +20,67 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runner choice for build and publish. The maintainer's self-hosted macOS release runner (a disposable VM cloned
+  # from the SIP-on image, label macos-rmount-release) is used while its host orchestrator keeps the repository
+  # variable RMOUNT_RUNNER_RELEASE_HEARTBEAT (ISO-8601 UTC) fresh (stale after 180 s); otherwise the jobs use the
+  # GitHub-hosted macos-26. Only a push to main, a push of a v* tag, or a manual run on main or a v* tag may get the
+  # self-hosted label; this workflow has no pull_request trigger. The orchestrator enforces the same rule and
+  # cancels anything else, so this is defence in depth.
+  pick-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      labels: ${{ steps.pick.outputs.labels }}
+    steps:
+      - name: Pick the runner labels
+        id: pick
+        env:
+          HEARTBEAT: ${{ vars.RMOUNT_RUNNER_RELEASE_HEARTBEAT }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          labels='"macos-26"'
+          trusted=false
+          case "$EVENT" in
+            push|workflow_dispatch)
+              case "$REF" in
+                refs/heads/main) trusted=true ;;
+                refs/tags/v[0-9]*) trusted=true ;;
+              esac ;;
+          esac
+          if [ "$trusted" = true ] && [ -n "$HEARTBEAT" ]; then
+            if beat=$(date -u -d "$HEARTBEAT" +%s 2>/dev/null); then
+              age=$(( $(date -u +%s) - beat ))
+              echo "Release runner heartbeat is ${age}s old"
+              if [ "$age" -ge -30 ] && [ "$age" -lt 180 ]; then
+                labels='["self-hosted","macos-rmount-release"]'
+              fi
+            else
+              echo "Heartbeat is not a valid date; using the hosted runner"
+            fi
+          fi
+          echo "Runner labels: $labels"
+          echo "labels=$labels" >> "$GITHUB_OUTPUT"
+
   build:
-    runs-on: macos-26
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.labels) }}
     timeout-minutes: 45
     steps:
+      # The self-hosted VM has no direct internet, only an HTTP(S) proxy, and Homebrew must not self-update.
+      # It has no gh: install it (hosted runners ship it). Tokens are never printed.
+      - name: Tune the environment for the self-hosted VM
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          {
+            echo "NO_PROXY=127.0.0.1,localhost,::1,${NO_PROXY:-}"
+            echo "no_proxy=127.0.0.1,localhost,::1,${no_proxy:-}"
+            echo "HOMEBREW_NO_AUTO_UPDATE=1"
+            echo "HOMEBREW_NO_INSTALL_CLEANUP=1"
+            echo "HOMEBREW_NO_ENV_HINTS=1"
+            echo "HOMEBREW_NO_INSTALL_UPGRADE=1"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0   # full history + tags, needed to list changes since the last release
@@ -61,16 +118,30 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [pick-runner, build]
     # Only version tags and main publish; a manual run from any other branch builds only.
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.labels) }}
     timeout-minutes: 15
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # The self-hosted VM has no direct internet, only an HTTP(S) proxy, and Homebrew must not self-update.
+      # It has no gh: install it (hosted runners ship it). Tokens are never printed.
+      - name: Tune the environment for the self-hosted VM
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          {
+            echo "NO_PROXY=127.0.0.1,localhost,::1,${NO_PROXY:-}"
+            echo "no_proxy=127.0.0.1,localhost,::1,${no_proxy:-}"
+            echo "HOMEBREW_NO_AUTO_UPDATE=1"
+            echo "HOMEBREW_NO_INSTALL_CLEANUP=1"
+            echo "HOMEBREW_NO_ENV_HINTS=1"
+            echo "HOMEBREW_NO_INSTALL_UPGRADE=1"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
