@@ -142,10 +142,6 @@ jobs:
             echo "HOMEBREW_NO_INSTALL_UPGRADE=1"
           } >> "$GITHUB_ENV"
 
-      - name: Ensure gh is installed (self-hosted image has none)
-        if: ${{ runner.environment == 'self-hosted' }}
-        run: command -v gh >/dev/null || brew install gh
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
