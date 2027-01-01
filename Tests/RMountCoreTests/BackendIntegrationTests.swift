@@ -234,7 +234,7 @@ final class BackendIntegrationTests: DebugTestCase {
         let summary = await manager.importRemotes(RcloneConfParser.parse(conf), defaultProtocol: .webdav,
                                                   buckets: ["it-s3": e["RMOUNT_IT_S3_BUCKET"]!])
         XCTAssertEqual(summary.imported, ["it-sftp", "it-ftp", "it-s3"])
-        XCTAssertEqual(summary.skipped.map { "\($0.name): \($0.reason)" }, ["it-crypt"])
+        XCTAssertEqual(summary.skipped.map(\.name), ["it-crypt"], "skipped: \(summary.skipped.map { "\($0.name): \($0.reason)" })")
 
         func remote(_ name: String) throws -> Remote {
             try XCTUnwrap(manager.sessions.first { $0.remote.name == name }).remote
