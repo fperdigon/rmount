@@ -15,7 +15,7 @@ struct RMountApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var menuBar: MenuBarController?
     var loginItemManager: LoginItemManager?
-    private var checkingTermination = false
+    private let quitGate = QuitGate()
     private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -78,17 +78,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let menuBar else { return .terminateNow }
-        guard !checkingTermination else { return .terminateLater }
-        checkingTermination = true
-        Task { @MainActor in
-            let shouldQuit = await menuBar.confirmQuit()
-            checkingTermination = false
-            sender.reply(toApplicationShouldTerminate: shouldQuit)
+        switch quitGate.request() {
+        case .terminateNow: return .terminateNow
+        case .ignore: return .terminateCancel
+        case .startConfirmation:
+            // Not `.terminateLater`: AppKit would wait in a nested loop that blocks the main queue
+            // and the confirmation could never run. Cancel now, ask, then terminate again.
+            Task { @MainActor in
+                let shouldQuit = await menuBar.confirmQuit()
+                if quitGate.finish(approved: shouldQuit) { NSApp.terminate(nil) }
+            }
+            return .terminateCancel
         }
-        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Last resort, independent of the main thread: if cleanup hangs, stop the tracked rclone
+        // processes and exit anyway (the next start reconciles leftovers).
+        if let url = menuBar?.manager.childRegistryURL {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 12) {
+                ChildRegistry(fileURL: url).killAll(grace: 1)
+                _exit(0)
+            }
+        }
         menuBar?.manager.shutdownAll()
     }
 }

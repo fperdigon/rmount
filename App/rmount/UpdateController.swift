@@ -72,7 +72,7 @@ final class UpdateController {
             await install(update)
         case .alertSecondButtonReturn:
             if let url = update.release.htmlURL { NSWorkspace.shared.open(url) }
-        case .alertThirdButtonReturn:
+        case .alertThirdButtonReturn, .abort:    // .abort: Quit was chosen while this was open
             break
         default:
             prefs.skippedUpdateTag = update.release.tag

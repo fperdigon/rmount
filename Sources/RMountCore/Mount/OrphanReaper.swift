@@ -7,7 +7,7 @@ import Darwin
 ///
 /// Only things provably RMount's are touched. An rclone process counts as RMount's when its
 /// argv has the exact shape `RcloneProcess` produces (`serve webdav|nfs ... --config
-/// <tmp>/rmount-rclone-<UUID>/rclone.conf --addr 127.0.0.1:<port> --rc --rc-addr 127.0.0.1:<port>`)
+/// <tmp>/rmount-rclone-[<bundle id>-]<UUID>/rclone.conf --addr 127.0.0.1:<port> --rc --rc-addr 127.0.0.1:<port>`)
 /// and it is orphaned (parent is launchd, pid 1). A running RMount's children have the app as
 /// parent, so a second instance never takes them. Every other rclone survives.
 public struct OrphanReaper {
@@ -53,7 +53,7 @@ public struct OrphanReaper {
     }
 
     private static let pattern = try! NSRegularExpression(
-        pattern: #"(?:^|/)rclone serve (?:webdav|nfs) .+? --config (\S+/rmount-rclone-[0-9A-Fa-f-]{36}/rclone\.conf) --addr 127\.0\.0\.1:(\d+) --rc --rc-addr 127\.0\.0\.1:\d+(?: |$)"#
+        pattern: #"(?:^|/)rclone serve (?:webdav|nfs) .+? --config (\S+/rmount-rclone-(?:[A-Za-z0-9._-]+-)?[0-9A-Fa-f-]{36}/rclone\.conf) --addr 127\.0\.0\.1:(\d+) --rc --rc-addr 127\.0\.0\.1:\d+(?: |$)"#
     )
 
     /// The RMount rclone this command line describes, or nil when it is not provably ours.
@@ -92,6 +92,15 @@ public struct OrphanReaper {
     /// Orphaned RMount rclone processes (parent is launchd).
     func orphans() -> [OwnedRclone] {
         listProcesses().filter { $0.ppid == 1 }.compactMap(Self.ownedRclone)
+    }
+
+    /// RMount rclone servers that are children of THIS app (`ownPID`) but that no session or mount
+    /// attempt knows (`knownPIDs`): a cancelled or stuck mount that left its `rclone serve` running.
+    /// They serve nothing, and the orphan rule (parent is launchd) never catches them while the app
+    /// lives. Children of another RMount instance, and every rclone that is not provably ours, are skipped.
+    public static func leakedChildren(_ processes: [ProcessInfo], ownPID: Int32, knownPIDs: Set<Int32>) -> [OwnedRclone] {
+        processes.filter { $0.ppid == ownPID && $0.pid != ownPID && !knownPIDs.contains($0.pid) }
+            .compactMap(ownedRclone)
     }
 
     /// Unmounts the localhost mounts served by an orphan, then stops the orphans and removes

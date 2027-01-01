@@ -158,9 +158,15 @@ with screenshots. Do this before opening or merging the PR and again after meani
 only touches docs or CI files is exempt. If the VM cannot be used, say so in the PR; never claim it was tested.
 
 Tools (user-level skill, not in this repo): `~/.claude/skills/utm-macos-vm/` (`SKILL.md`, `LESSONS.md`, `scripts/`).
-Read `LESSONS.md` first and append what you learn. VM name: `rmount-test-base` (to be renamed `macos-test-base`;
-`utmctl list` shows the current one). `S=~/.claude/skills/utm-macos-vm/scripts`. Guest login is in the skill's
-`guest-account.txt`; never print it or commit it.
+Read `LESSONS.md` first and append what you learn. **Test in a disposable copy-on-write clone of the stopped golden
+VM `runner-base`, not in the base test VMs**: `utmctl clone runner-base --name rmount-<pr>-test` (about 0.3 s, almost no
+disk), start it without `--hide` to take screenshots, and `utmctl stop` + `utmctl delete` it at the end. Never start or
+modify `runner-base`, `rmount-test-base` or `macos-test-rmount26` themselves, and never name a clone `runner-job-*` (the CI
+orchestrator deletes those). The clone has SSH, passwordless sudo, Full Disk Access for `sshd-keygen-wrapper` and Xcode, on
+the Host Only network: the host is `192.168.160.1`, bind test servers to that address only. It is not a clean Mac, so
+first launch from the DMG (Gatekeeper) needs a clean VM and the maintainer's OK. Details: SilverBullet `Homelab/RMount UTM
+Test VM`. `S=~/.claude/skills/utm-macos-vm/scripts`. Guest login is in the skill's `guest-account.txt`; never print it or
+commit it.
 
 Flow:
 

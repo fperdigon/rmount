@@ -130,13 +130,26 @@ final class MenuBarController {
         checkUpdates.target = self
         menu.addItem(checkUpdates)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        // Own target and action, never the responder chain: this item stays enabled while a modal
+        // dialog (update, Keychain, upload warning) is open, and quitting must always be possible.
+        let quit = NSMenuItem(title: "Quit", action: #selector(quitNow), keyEquivalent: "q")
+        quit.target = self
+        quit.isEnabled = true
+        menu.addItem(quit)
         statusItem.menu = menu
+    }
+
+    /// Ends any modal dialog of ours, then quits.
+    @objc func quitNow() {
+        if NSApp.modalWindow != nil { NSApp.abortModal() }
+        NSApp.terminate(nil)    // answered at once by applicationShouldTerminate, never "later"
     }
 
     func confirmQuit() async -> Bool {
         if updater.isRelaunching { return true }
-        await manager.refreshUploadStatus()
+        // A hung rclone must not hold up quitting: past 5 s the warning uses what is known.
+        let manager = self.manager
+        await TimeLimit.run(seconds: 5, fallback: ()) { await manager.refreshUploadStatus() }
         return UploadSafetyAlert.confirm(
             UploadGuard.warning(for: .quit, uploads: manager.pendingUploads())
         )
@@ -164,7 +177,7 @@ final class MenuBarController {
         case .mounted: dot = "●"
         case .failed: dot = "✕"
         }
-        return "\(dot) \(session.remote.name)"
+        return "\(dot) \(RemoteName.menuTitle(session.remote, among: manager.sessions.map(\.remote)))"
     }
 
     @objc private func toggleMount(_ sender: NSMenuItem) {

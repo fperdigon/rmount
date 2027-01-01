@@ -10,6 +10,9 @@ public class Mounter {
         /// The volume is in use (open files, a Finder window); a plain unmount was refused.
         case busy(mountpoint: String)
         case netFSFailed(status: Int32)
+        /// Another mount is stacked on top of this remote's, so it cannot be removed without
+        /// unmounting that one too. Nothing was unmounted.
+        case shadowed(mountpoint: String)
 
         public var errorDescription: String? {
             switch self {
@@ -23,6 +26,8 @@ public class Mounter {
                 return "\(mp) is in use by an app or Finder, so it was not unmounted."
             case .netFSFailed(let status):
                 return "NetFS mount failed (status \(status))"
+            case .shadowed(let mp):
+                return "Another mount is stacked on top of this one at \(mp). Unmount the other remote first."
             }
         }
     }
@@ -109,11 +114,38 @@ public class Mounter {
         )
     }
 
+    /// Mountpoints handed out by `reserveMountpoint`, by path. Guarded by `claimLock`.
+    private var claims: [String: UUID] = [:]
+    private let claimLock = NSLock()
+
     /// NFS mounts go through `mount_nfs`, which runs as the user and so can't create
     /// folders in the root-owned `/Volumes`. Mount into a user-owned folder instead:
     /// `~/rmount/<name>`. A leftover empty directory from a previous mount is reused;
     /// a directory that is a live mount or has content gets a `-2`, `-3`, ... suffix.
+    /// This variant reserves nothing; sessions use `reserveMountpoint`.
     public func resolveMountpoint(name: String) throws -> String {
+        try claimLock.withLock { try pickMountpoint(name: name, owner: nil) }
+    }
+
+    /// Like `resolveMountpoint`, but the path is also claimed for `owner` (a remote id) under a
+    /// lock, so sessions with the same name, started at the same moment, get different folders
+    /// (`<name>`, `<name>-2`, ...). Call `releaseMountpoint(owner:)` when the mount is gone.
+    public func reserveMountpoint(name: String, owner: UUID) throws -> String {
+        try claimLock.withLock {
+            claims = claims.filter { $0.value != owner }
+            let path = try pickMountpoint(name: name, owner: owner)
+            claims[path] = owner
+            return path
+        }
+    }
+
+    /// Forgets the folder claimed for `owner` (mount failed, was unmounted or its remote deleted).
+    public func releaseMountpoint(owner: UUID) {
+        claimLock.withLock { claims = claims.filter { $0.value != owner } }
+    }
+
+    /// Caller holds `claimLock`. With an owner, folders claimed by other owners are skipped.
+    private func pickMountpoint(name: String, owner: UUID?) throws -> String {
         let fm = FileManager.default
         let base = mountBase
         do {
@@ -133,9 +165,13 @@ public class Mounter {
         }
         var candidate = try inBase(name)
         var counter = 2
-        while fm.fileExists(atPath: candidate) {
-            let contents = (try? fm.contentsOfDirectory(atPath: candidate)) ?? ["?"]
-            if contents.isEmpty && !isMountPoint(candidate) { return candidate }
+        while true {
+            let claimedByOther = owner != nil && claims[candidate].map { $0 != owner } == true
+            if !claimedByOther {
+                if !fm.fileExists(atPath: candidate) { break }
+                let contents = (try? fm.contentsOfDirectory(atPath: candidate)) ?? ["?"]
+                if contents.isEmpty && !isMountPoint(candidate) { return candidate }
+            }
             candidate = try inBase("\(name)-\(counter)")
             counter += 1
         }
@@ -168,15 +204,21 @@ public class Mounter {
     /// whose mountpoint is under `mountBase` (NFS) or that come from `http://127.0.0.1:<port>/`.
     /// `mount` does not show NFS ports, so those come from `nfsstat -m`.
     static func parseLocalMounts(mountOutput: String, nfsstatOutput: String, mountBase: String) -> [LocalMount] {
-        var nfsPorts: [String: Int] = [:]
+        // One entry per mount, in mount order: stacked mounts on one path give several ports.
+        var nfsPorts: [String: [Int?]] = [:]
         var current: String?
+        var gotPort = true
         for line in nfsstatOutput.split(separator: "\n", omittingEmptySubsequences: false) {
             if let r = line.range(of: " from 127.0.0.1:") {
                 current = String(line[..<r.lowerBound])
-            } else if let path = current, nfsPorts[path] == nil, let r = line.range(of: #"(?<![a-z])port=(\d+)"#, options: .regularExpression) {
-                nfsPorts[path] = Int(line[r].dropFirst("port=".count))
+                nfsPorts[current!, default: []].append(nil)
+                gotPort = false
+            } else if let path = current, !gotPort, let r = line.range(of: #"(?<![a-z])port=(\d+)"#, options: .regularExpression) {
+                nfsPorts[path]![nfsPorts[path]!.count - 1] = Int(line[r].dropFirst("port=".count))
+                gotPort = true
             }
         }
+        var nfsSeen: [String: Int] = [:]
         var result: [LocalMount] = []
         let base = mountBase.hasSuffix("/") ? mountBase : mountBase + "/"
         for line in mountOutput.split(separator: "\n") {
@@ -185,7 +227,10 @@ public class Mounter {
             let path = String(line[on.upperBound..<paren.lowerBound])
             let fsType = line[paren.upperBound...].prefix { $0 != "," && $0 != ")" }
             if fsType == "nfs", source.hasPrefix("127.0.0.1:"), path.hasPrefix(base) {
-                result.append(LocalMount(path: path, kind: .nfs, port: nfsPorts[path]))
+                let k = nfsSeen[path, default: 0]
+                nfsSeen[path] = k + 1
+                let ports = nfsPorts[path] ?? []
+                result.append(LocalMount(path: path, kind: .nfs, port: k < ports.count ? ports[k] : nil))
             } else if fsType == "webdav", source.hasPrefix("http://127.0.0.1:") {
                 let after = source.dropFirst("http://127.0.0.1:".count)
                 result.append(LocalMount(path: path, kind: .webdav, port: Int(after.prefix { $0.isNumber })))
@@ -213,7 +258,11 @@ public class Mounter {
     public func reconcileLeftoverNFSMounts() -> [String] {
         var cleaned: [String] = []
         for m in currentLocalMounts() where m.kind == .nfs {
-            try? forceUnmount(mountpoint: m.path)
+            // Stacked leftovers on one path need one unmount per layer.
+            for _ in 0..<8 {
+                try? forceUnmount(mountpoint: m.path)
+                if !isMounted(mountpoint: m.path) { break }
+            }
             if let port = m.port { killRcloneOnPort(port) }
             if !isMounted(mountpoint: m.path) {
                 rmdir(m.path)    // POSIX rmdir: only removes an empty directory
@@ -309,6 +358,50 @@ public class Mounter {
         } catch MountError.unmountFailed(let stderr, let code) {
             if Self.isBusyFailure(stderr) { throw MountError.busy(mountpoint: mountpoint) }
             throw MountError.unmountFailed(stderr: stderr, exitCode: code)
+        }
+    }
+
+    /// What is on `mountpoint` from the point of view of the remote served on `port`.
+    enum OwnLayer: Equatable {
+        /// Our mount is the only or the topmost one: safe to unmount.
+        case top
+        /// Our mount is there but another is stacked above it.
+        case shadowed
+        /// Ours is not among the mounts there (already gone); the others are not ours to touch.
+        case absent
+        /// The ports cannot be told (no `nfsstat` data): fall back to a plain unmount.
+        case unknown
+    }
+
+    static func ownLayer(in layers: [LocalMount], port: Int) -> OwnLayer {
+        guard !layers.isEmpty else { return .unknown }
+        if layers.contains(where: { $0.port == nil }) { return .unknown }
+        guard let i = layers.lastIndex(where: { $0.port == port }) else { return .absent }
+        return i == layers.count - 1 ? .top : .shadowed
+    }
+
+    /// The mounts on exactly `mountpoint`, bottom to top.
+    func layers(at mountpoint: String) -> [LocalMount] {
+        let resolved = URL(fileURLWithPath: mountpoint).resolvingSymlinksInPath().path
+        return currentLocalMounts().filter { $0.path == mountpoint || $0.path == resolved }
+    }
+
+    /// Unmounts the mount of the remote served on `port` at `mountpoint`, and only that one. Where
+    /// several mounts are stacked on the path (an old run left them) it never unmounts another
+    /// remote's layer: it throws `.shadowed` when ours is not on top, does nothing when ours is
+    /// gone, and throws if a layer of ours is still there afterwards. Without a port, or for a
+    /// mount that is not an RMount NFS one (WebDAV mountpoints are unique already), it is `unmount`.
+    public func unmountOwn(mountpoint: String, port: Int?, force: Bool) throws {
+        guard let port else { return try unmount(mountpoint: mountpoint, force: force) }
+        switch Self.ownLayer(in: layers(at: mountpoint).filter { $0.kind == .nfs }, port: port) {
+        case .absent: return
+        case .shadowed: throw MountError.shadowed(mountpoint: mountpoint)
+        case .unknown: return try unmount(mountpoint: mountpoint, force: force)
+        case .top:
+            try unmount(mountpoint: mountpoint, force: force)
+            if layers(at: mountpoint).contains(where: { $0.port == port }) {
+                throw MountError.unmountFailed(stderr: "the mount is still present", exitCode: -1)
+            }
         }
     }
 

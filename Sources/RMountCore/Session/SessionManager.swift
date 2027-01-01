@@ -41,6 +41,24 @@ public final class SessionManager: ObservableObject {
     public var portWaitTimeout: TimeInterval = 30
 
     private var retryTasks: [UUID: Task<Void, Never>] = [:]
+    /// Pids of the rclone servers this run started, for the next launch to clean up after a crash.
+    private var childRegistry: ChildRegistry { ChildRegistry(fileURL: childRegistryURL) }
+    /// Where the pid record lives; readable from any thread for the quit watchdog.
+    public nonisolated let childRegistryURL: URL
+
+    /// Rewrites the on-disk record from the rclone processes sessions and attempts hold right now.
+    private func syncChildRegistry() {
+        var entries: [ChildRegistry.Entry] = []
+        var seen = Set<Int32>()
+        func add(_ p: Process?, _ cfg: URL?) {
+            guard let p, p.isRunning, let cfg, seen.insert(p.processIdentifier).inserted else { return }
+            entries.append(.init(pid: p.processIdentifier, ownerPID: getpid(),
+                                 configDir: cfg.deletingLastPathComponent().path))
+        }
+        for s in sessions { add(s.rcloneProcess, s.rcloneConfigURL) }
+        for a in mountAttempts.values { add(a.process, a.configURL) }
+        childRegistry.save(entries)
+    }
     private var sessionCancellables: [UUID: AnyCancellable] = [:]
 
     public init(
@@ -65,6 +83,7 @@ public final class SessionManager: ObservableObject {
         self.keychain = keychain
         self.mounter = mounter
         self.logsDir = logsDir
+        self.childRegistryURL = logsDir.deletingLastPathComponent().appendingPathComponent("children.json")
         self.cacheRoot = cacheRoot ?? logsDir.deletingLastPathComponent().appendingPathComponent("cache", isDirectory: true)
         self.legacyCacheRoot = legacyCacheRoot ?? LegacyVFSCache.defaultRoot
         self.rcloneBinary = rcloneBinary
@@ -215,18 +234,40 @@ public final class SessionManager: ObservableObject {
     public func autoMountAll() {
         let mounter = self.mounter
         let volnames = sessions.map { mounter.volumeName(from: $0.remote.name) }
+        let registry = childRegistry
         Task { @MainActor [weak self] in
             // pgrep / mount / diskutil: keep them off the main thread.
             try? await Self.offMain {
                 for v in volnames { mounter.reconcileStaleMount(volumeName: v) }
                 mounter.reconcileLeftoverNFSMounts()
                 mounter.reconcileOrphanedRclone()
+                registry.reapStale(processes: OrphanReaper.systemProcesses())
             }
             guard let self else { return }
+            let listing = (try? await Self.offMain { OrphanReaper.systemProcesses() }) ?? []
+            self.reapLeakedRclone(processes: listing)
             for session in self.sessions where session.remote.autoMount {
                 self.scheduleMount(remoteID: session.id, attempt: 0)
             }
         }
+    }
+
+    /// Stops `rclone serve` processes this app started but no session or mount attempt owns. The
+    /// check against the known pids runs here on the main actor, where a spawn and its registration
+    /// happen together, so a mount that just started is never taken for a leak. Returns the pids stopped.
+    @discardableResult
+    func reapLeakedRclone(processes: [OrphanReaper.ProcessInfo], ownPID: Int32 = getpid(),
+                          terminate: (Int32) -> Void = { kill($0, SIGTERM) }) -> [Int32] {
+        var known = Set<Int32>()
+        for s in sessions { if let p = s.rcloneProcess { known.insert(p.processIdentifier) } }
+        for a in mountAttempts.values { if let p = a.process { known.insert(p.processIdentifier) } }
+        var stopped: [Int32] = []
+        for o in OrphanReaper.leakedChildren(processes, ownPID: ownPID, knownPIDs: known) {
+            terminate(o.pid)
+            try? FileManager.default.removeItem(at: o.configURL.deletingLastPathComponent())
+            stopped.append(o.pid)
+        }
+        return stopped
     }
 
     /// Runs blocking work (Process.waitUntilExit, NetFS, sockets) on a background queue so
@@ -287,6 +328,7 @@ public final class SessionManager: ObservableObject {
 
     public func add(_ remote: Remote, sftpSecrets: SFTPSecrets? = nil, s3Secrets: S3Secrets? = nil, ftpSecrets: FTPSecrets? = nil, optionSecrets: [String: String]? = nil) throws {
         try RemoteName.validate(remote.name)
+        try RemoteName.validateUnique(remote, among: try store.load())
         if let s = sftpSecrets {
             if let pwd = s.password { try keychain.set(remoteID: remote.id, kind: .password, value: pwd) }
             if let pp = s.keyPassphrase { try keychain.set(remoteID: remote.id, kind: .keyPassphrase, value: pp) }
@@ -308,6 +350,14 @@ public final class SessionManager: ObservableObject {
         try reload()
     }
 
+    /// The error `add` (no `editing`) or `update` would raise for a duplicate, for the Add/Edit form.
+    public func conflictMessage(for remote: Remote, editing: Remote? = nil) -> String? {
+        guard let all = try? store.load() else { return nil }
+        do { try RemoteName.validateUnique(remote, among: all, previous: editing) }
+        catch { return error.localizedDescription }
+        return nil
+    }
+
     /// Updates an existing remote in `remotes.json`. Backend type cannot change.
     /// Secret fields (`SFTPSecrets.password`, `S3Secrets.accessKeyID`/`secretAccessKey`,
     /// `FTPSecrets.password`, `optionSecrets`) are interpreted as "blank means keep existing": only
@@ -315,6 +365,8 @@ public final class SessionManager: ObservableObject {
     /// is preserved so an in-flight `.starting` status survives the update.
     public func update(_ remote: Remote, sftpSecrets: SFTPSecrets? = nil, s3Secrets: S3Secrets? = nil, ftpSecrets: FTPSecrets? = nil, optionSecrets: [String: String]? = nil) throws {
         try RemoteName.validate(remote.name)
+        let saved = try store.load()
+        try RemoteName.validateUnique(remote, among: saved, previous: saved.first { $0.id == remote.id })
         if let s = sftpSecrets {
             if let pwd = s.password, !pwd.isEmpty { try keychain.set(remoteID: remote.id, kind: .password, value: pwd) }
             if let pp = s.keyPassphrase, !pp.isEmpty { try keychain.set(remoteID: remote.id, kind: .keyPassphrase, value: pp) }
@@ -351,10 +403,27 @@ public final class SessionManager: ObservableObject {
         retryTasks[remoteID]?.cancel()
         retryTasks[remoteID] = nil
         let hadPendingUploads = uploadStatus[remoteID]?.hasPending ?? false
-        if let attempt = mountAttempts[remoteID] { abort(attempt, unmountBlocking: true) }
-        if let session = sessions.first(where: { $0.id == remoteID }), case .mounted = session.status {
-            try? await unmount(remoteID: remoteID, force: true)
+        if let attempt = mountAttempts[remoteID] {
+            // A mount still starting: stop its rclone now; the attempt's task undoes the rest
+            // (it sees the session gone) and any mountpoint it already has is removed below.
+            attempt.cancelled = true
+            attempt.task?.cancel()
+            if let proc = attempt.process, proc.isRunning { proc.terminate() }
+            if attempt.mountpoint != nil, let session = sessions.first(where: { $0.id == remoteID }) {
+                session.mountpoint = attempt.mountpoint
+                session.servePort = attempt.servePort
+            }
         }
+        if let session = sessions.first(where: { $0.id == remoteID }) {
+            // Whatever state it is in (mounted, starting, stuck stopping, failed): unmount what
+            // is there. A failure is shown to the caller and the remote is kept.
+            if let mp = session.mountpoint {
+                let mounter = self.mounter, port = session.servePort
+                try await Self.offMain { try mounter.unmountOwn(mountpoint: mp, port: port, force: true) }
+            }
+            finishUnmount(session)    // stops its rclone, removes temp files, frees the mountpoint
+        }
+        mounter.releaseMountpoint(owner: remoteID)
         stopUploadMonitor(remoteID: remoteID)          // no controller may save again after the state file is removed
         transfersStore?.remove(remote: remoteID.uuidString)
         try? keychain.delete(remoteID: remoteID, kind: .password)
@@ -671,6 +740,7 @@ public final class SessionManager: ObservableObject {
         var configURL: URL?
         var ephemeralKeyURL: URL?
         var mountpoint: String?
+        var servePort: Int?
         var cancelled = false
     }
 
@@ -693,7 +763,7 @@ public final class SessionManager: ObservableObject {
         attempt.task?.cancel()
         if let proc = attempt.process, proc.isRunning { proc.terminate() }
         if blocking, let mp = attempt.mountpoint {
-            try? mounter.unmount(mountpoint: mp)
+            try? mounter.unmountOwn(mountpoint: mp, port: attempt.servePort, force: false)
             attempt.mountpoint = nil
         }
     }
@@ -743,8 +813,10 @@ public final class SessionManager: ObservableObject {
             attempt.configURL = nil
             if let mp = attempt.mountpoint {
                 attempt.mountpoint = nil
-                _ = try? await Self.offMain { try mounter.unmount(mountpoint: mp) }
+                let port = attempt.servePort
+                _ = try? await Self.offMain { try mounter.unmountOwn(mountpoint: mp, port: port, force: false) }
             }
+            mounter.releaseMountpoint(owner: remoteID)
         }
         /// Cancelled: roll back and leave the session idle (or gone) without an error.
         func finishCancelled() async {
@@ -807,7 +879,9 @@ public final class SessionManager: ObservableObject {
             /// ignores it and the isRunning check below fails the mount; once mounted it drops the mount.
             func register(_ sp: RcloneProcess.Spawned) {
                 attempt.process = sp.process
+                attempt.servePort = sp.port
                 attempt.configURL = sp.configURL
+                syncChildRegistry()
                 let watching = sp.process
                 watching.terminationHandler = { [weak self, weak session] _ in
                     // Bind strong locals first: older compilers reject using the captured weak
@@ -847,7 +921,7 @@ public final class SessionManager: ObservableObject {
             case .nfs:
                 let (port, name) = (spawned.port, remote.name)
                 mountpoint = try await Self.offMain {
-                    let mp = try mounter.resolveMountpoint(name: name)
+                    let mp = try mounter.reserveMountpoint(name: name, owner: remoteID)
                     try mounter.mountNFS(host: "127.0.0.1", port: port, exportPath: "/", name: name, mountpoint: mp)
                     return mp
                 }
@@ -861,6 +935,7 @@ public final class SessionManager: ObservableObject {
 
             session.rcloneProcess = spawned.process
             session.mountpoint = mountpoint
+            session.servePort = spawned.port
             session.ephemeralKeyURL = attempt.ephemeralKeyURL
             session.rcloneConfigURL = spawned.configURL
             session.transition(to: .mounted(at: mountpoint))
@@ -885,16 +960,18 @@ public final class SessionManager: ObservableObject {
     public func unmount(remoteID: UUID, force: Bool = false) async throws {
         guard let session = sessions.first(where: { $0.id == remoteID }) else { return }
         switch session.status {
-        case .starting, .stopping: return
+        case .starting: return
+        case .stopping where !force: return    // a forced unmount may retry one that is stuck
         default: break
         }
         retryTasks[remoteID]?.cancel()
         retryTasks[remoteID] = nil
-        let previous = session.status
+        var previous = session.status
+        if case .stopping = previous, let mp = session.mountpoint { previous = .mounted(at: mp) }
         session.transition(to: .stopping)
         if let mp = session.mountpoint {
-            let mounter = self.mounter
-            do { try await Self.offMain { try mounter.unmount(mountpoint: mp, force: force) } }
+            let mounter = self.mounter, port = session.servePort
+            do { try await Self.offMain { try mounter.unmountOwn(mountpoint: mp, port: port, force: force) } }
             catch {
                 session.transition(to: previous)    // still mounted (e.g. busy)
                 throw error
@@ -910,7 +987,7 @@ public final class SessionManager: ObservableObject {
         retryTasks[remoteID]?.cancel()
         retryTasks[remoteID] = nil
         if let mp = session.mountpoint {
-            try mounter.unmount(mountpoint: mp, force: true)
+            try mounter.unmountOwn(mountpoint: mp, port: session.servePort, force: true)
         }
         finishUnmount(session)
     }
@@ -928,8 +1005,11 @@ public final class SessionManager: ObservableObject {
         persistRefreshedSecrets(session)
         session.rcloneProcess = nil
         session.mountpoint = nil
+        session.servePort = nil
         session.ephemeralKeyURL = nil
         session.rcloneConfigURL = nil
+        mounter.releaseMountpoint(owner: session.id)
+        syncChildRegistry()
         session.transition(to: .idle)
     }
 
@@ -962,9 +1042,11 @@ public final class SessionManager: ObservableObject {
         let mountpoint = session.mountpoint
         session.rcloneProcess = nil
         if let mp = mountpoint {
-            let mounter = self.mounter
-            _ = try? await Self.offMain { try mounter.forceUnmount(mountpoint: mp) }
+            let mounter = self.mounter, port = session.servePort
+            _ = try? await Self.offMain { try mounter.unmountOwn(mountpoint: mp, port: port, force: true) }
         }
+        mounter.releaseMountpoint(owner: session.id)
+        session.servePort = nil
         if let url = session.ephemeralKeyURL { try? FileManager.default.removeItem(at: url) }
         // rclone is gone, so its config is final: keep a refreshed token, then delete the temp dir.
         persistRefreshedSecrets(session)
@@ -1041,35 +1123,55 @@ public final class SessionManager: ObservableObject {
     public func shutdownAll(deadline: TimeInterval = 8) {
         for (_, task) in retryTasks { task.cancel() }
         retryTasks.removeAll()
-        for attempt in Array(mountAttempts.values) { abort(attempt, unmountBlocking: true) }
+        // Every rclone this app started, whatever state its session ended in.
+        var children: [Process] = sessions.compactMap(\.rcloneProcess)
+        children += mountAttempts.values.compactMap(\.process)
+        // Mounts still starting are unmounted in the bounded, parallel group below, not on this thread.
+        var attemptTargets: [(String, Int?)] = []
+        for attempt in Array(mountAttempts.values) {
+            if let mp = attempt.mountpoint { attemptTargets.append((mp, attempt.servePort)) }
+            abort(attempt, unmountBlocking: false)
+            attempt.mountpoint = nil
+        }
         // Invalidate every callback before unmounting: even a busy volume must not
         // republish Finder progress while the app is quitting.
         for remoteID in Array(uploadMonitors.keys) { stopUploadMonitor(remoteID: remoteID) }
         finderProgressPublisher.clearAll()
         finderBadgeTracker.clearAll()
-        let targets = sessions.compactMap { s -> (RemoteSession, String)? in
-            if case .mounted = s.status, let mp = s.mountpoint { return (s, mp) }
+        let targets = sessions.compactMap { s -> (RemoteSession, String, Int?)? in
+            if case .mounted = s.status, let mp = s.mountpoint { return (s, mp, s.servePort) }
             return nil
         }
         let mounter = self.mounter
         let group = DispatchGroup()
         let failed = NSLock()
         var failedIDs = Set<UUID>()
-        for (session, mp) in targets {
+        for (session, mp, port) in targets {
             let id = session.id
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                do { try mounter.unmount(mountpoint: mp, force: true) }
+                do { try mounter.unmountOwn(mountpoint: mp, port: port, force: true) }
                 catch { failed.lock(); failedIDs.insert(id); failed.unlock() }
+                group.leave()
+            }
+        }
+        for (mp, port) in attemptTargets {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? mounter.unmountOwn(mountpoint: mp, port: port, force: true)
                 group.leave()
             }
         }
         _ = group.wait(timeout: .now() + deadline)
         failed.lock(); let failedNow = failedIDs; failed.unlock()
         // A failed (busy) unmount keeps its session as it was; a hung one is abandoned.
-        for (session, _) in targets where !failedNow.contains(session.id) {
+        for (session, _, _) in targets where !failedNow.contains(session.id) {
             finishUnmount(session)
         }
+        // A busy or hung unmount keeps its session, but the app is quitting: no rclone may outlive
+        // it. SIGTERM first, SIGKILL after a short grace.
+        ChildRegistry.stopAll(children, grace: 2)
+        childRegistry.save([])
     }
 
     public func logURL(for remoteID: UUID) -> URL {

@@ -11,6 +11,9 @@ enum UploadSafetyAlert {
         alert.alertStyle = .warning
         alert.addButton(withTitle: warning.waitButtonTitle)
         alert.addButton(withTitle: warning.confirmButtonTitle)
-        return alert.runModal() == .alertSecondButtonReturn
+        let response = alert.runModal()
+        // `.abort` means Quit was chosen in the menu while this dialog was open: quit anyway.
+        return TimeLimit.shouldQuit(warning: true, userConfirmed: response == .alertSecondButtonReturn,
+                                    aborted: response == .abort)
     }
 }
