@@ -42,8 +42,9 @@ public final class SessionManager: ObservableObject {
 
     private var retryTasks: [UUID: Task<Void, Never>] = [:]
     /// Pids of the rclone servers this run started, for the next launch to clean up after a crash.
-    private lazy var childRegistry = ChildRegistry(
-        fileURL: logsDir.deletingLastPathComponent().appendingPathComponent("children.json"))
+    private var childRegistry: ChildRegistry { ChildRegistry(fileURL: childRegistryURL) }
+    /// Where the pid record lives; readable from any thread for the quit watchdog.
+    public nonisolated let childRegistryURL: URL
 
     /// Rewrites the on-disk record from the rclone processes sessions and attempts hold right now.
     private func syncChildRegistry() {
@@ -82,6 +83,7 @@ public final class SessionManager: ObservableObject {
         self.keychain = keychain
         self.mounter = mounter
         self.logsDir = logsDir
+        self.childRegistryURL = logsDir.deletingLastPathComponent().appendingPathComponent("children.json")
         self.cacheRoot = cacheRoot ?? logsDir.deletingLastPathComponent().appendingPathComponent("cache", isDirectory: true)
         self.legacyCacheRoot = legacyCacheRoot ?? LegacyVFSCache.defaultRoot
         self.rcloneBinary = rcloneBinary

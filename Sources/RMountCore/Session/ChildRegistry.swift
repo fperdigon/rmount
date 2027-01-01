@@ -51,6 +51,16 @@ public struct ChildRegistry {
         return stopped
     }
 
+    /// Last resort for a quit that hangs, usable from any thread: SIGTERM the recorded rclone
+    /// processes this app owns, wait up to `grace`, then SIGKILL the survivors.
+    public func killAll(grace: TimeInterval, ownerPID: Int32 = getpid()) {
+        let pids = load().filter { $0.ownerPID == ownerPID }.map(\.pid).filter { $0 > 1 && kill($0, 0) == 0 }
+        for p in pids { kill(p, SIGTERM) }
+        let end = Date().addingTimeInterval(grace)
+        while Date() < end, pids.contains(where: { kill($0, 0) == 0 }) { Thread.sleep(forTimeInterval: 0.05) }
+        for p in pids where kill(p, 0) == 0 { kill(p, SIGKILL) }
+    }
+
     /// SIGTERM every running process in `processes`, wait up to `grace` seconds (polling, never
     /// `waitUntilExit` after a kill), then SIGKILL what is left. Returns how many needed SIGKILL.
     @discardableResult

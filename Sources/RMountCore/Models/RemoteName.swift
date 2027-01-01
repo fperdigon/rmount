@@ -90,6 +90,22 @@ public enum RemoteName {
         }
     }
 
+    /// Menu title of a remote: its name, plus where it points when another remote has the same
+    /// name (old files can hold such duplicates) so the rows can be told apart.
+    public static func menuTitle(_ remote: Remote, among all: [Remote]) -> String {
+        let key = comparisonKey(remote.name)
+        guard all.contains(where: { $0.id != remote.id && comparisonKey($0.name) == key }) else { return remote.name }
+        let place: String
+        switch remote.backend {
+        case .sftp(let c): place = c.remotePath
+        case .ftp(let c): place = c.remotePath
+        case .s3(let c): place = c.prefix.isEmpty ? c.bucket : c.bucket + "/" + c.prefix
+        case .rclone(let c): place = c.remotePath
+        }
+        let shown = place.isEmpty ? String(remote.id.uuidString.prefix(4)) : place
+        return "\(remote.name) (\(shown))"
+    }
+
     /// A single safe path component for `name`: no separators or control characters, and no
     /// leading dots or dashes (so it can be neither `.`/`..`, hidden, nor read as an option).
     public static func pathComponent(from name: String) -> String {

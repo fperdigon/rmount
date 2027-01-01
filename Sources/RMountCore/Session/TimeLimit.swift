@@ -36,3 +36,36 @@ public enum TimeLimit {
         !warning || userConfirmed || aborted
     }
 }
+
+/// Decides what `applicationShouldTerminate` does. It never answers "later": AppKit waits for such
+/// an answer inside a nested loop that blocks the main queue, so the confirmation runs on its own
+/// after the request is cancelled, and a second `terminate` is sent once it is approved.
+public final class QuitGate {
+    public enum Decision: Equatable {
+        /// Let the app terminate now.
+        case terminateNow
+        /// Cancel this request and start the confirmation (pending uploads) in the background.
+        case startConfirmation
+        /// A confirmation is already running: cancel this request.
+        case ignore
+    }
+    private enum State { case idle, confirming, approved }
+    private var state = State.idle
+    private let lock = NSLock()
+    public init() {}
+
+    public func request() -> Decision {
+        lock.withLock {
+            switch state {
+            case .approved: return .terminateNow
+            case .confirming: return .ignore
+            case .idle: state = .confirming; return .startConfirmation
+            }
+        }
+    }
+
+    /// Returns true when the caller must call `terminate` again.
+    public func finish(approved: Bool) -> Bool {
+        lock.withLock { state = approved ? .approved : .idle; return approved }
+    }
+}

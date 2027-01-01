@@ -142,7 +142,7 @@ final class MenuBarController {
     /// Ends any modal dialog of ours, then quits.
     @objc func quitNow() {
         if NSApp.modalWindow != nil { NSApp.abortModal() }
-        DispatchQueue.main.async { NSApp.terminate(nil) }
+        NSApp.terminate(nil)    // answered at once by applicationShouldTerminate, never "later"
     }
 
     func confirmQuit() async -> Bool {
@@ -177,7 +177,7 @@ final class MenuBarController {
         case .mounted: dot = "●"
         case .failed: dot = "✕"
         }
-        return "\(dot) \(session.remote.name)"
+        return "\(dot) \(RemoteName.menuTitle(session.remote, among: manager.sessions.map(\.remote)))"
     }
 
     @objc private func toggleMount(_ sender: NSMenuItem) {
