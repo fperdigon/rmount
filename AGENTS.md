@@ -97,8 +97,11 @@ environment without macOS, open a PR and let CI be the judge.
   (build, tests, coverage, app compile, then all integration suites as steps), so a PR waits for a runner once and
   holds one macOS slot. New integration suites go as steps in `build-test`, not as new macOS jobs. Agents opening several PRs open them as drafts, combine work for testing on one
   integration branch/PR, and mark PRs ready one or two at a time; never start more than ~4 full CI runs at once,
-  which leaves a slot free. If GitHub-hosted macOS runners are unavailable, say so and ask the maintainer (no local
-  runners are set up).
+  which leaves a slot free. If GitHub-hosted macOS runners are unavailable, say so and ask the maintainer.
+  `build-test` runs on the maintainer's self-hosted macOS VM runner (label `macos-rmount`) while the repository
+  variable `RMOUNT_RUNNER_HEARTBEAT` is under 180 s old, and on `macos-26` otherwise (`pick-runner` job in `ci.yml`);
+  fork PRs never get the self-hosted label. The self-hosted VM reaches the internet only through an HTTP(S) proxy, so
+  CI steps must not need raw TCP, ssh git remotes or direct DNS.
 - Stacked PRs: base a PR on the branch it depends on (`--base <branch>`); GitHub retargets it to `main` when that
   branch merges. Merge them in order.
 - Do not commit `AGENTS.md` edits that are not yours: stage files by name (`git add <paths>`), never `git add -A`.
