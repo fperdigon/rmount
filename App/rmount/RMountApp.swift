@@ -89,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Last resort: if cleanup hangs, exit anyway (the next start reconciles leftovers).
+        DispatchQueue.global().asyncAfter(deadline: .now() + 12) { _exit(0) }
         menuBar?.manager.shutdownAll()
     }
 }
