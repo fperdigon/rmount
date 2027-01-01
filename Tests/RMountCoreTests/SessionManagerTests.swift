@@ -55,6 +55,23 @@ final class FakeMounter: Mounter {
 
     override func resolveMountpoint(name: String) throws -> String { "/Volumes/\(name)" }
 
+    /// When true, `reserveMountpoint` is the real one (under the `mountBase` given to the init).
+    var realMountpoints = false
+    override func reserveMountpoint(name: String, owner: UUID) throws -> String {
+        realMountpoints ? try super.reserveMountpoint(name: name, owner: owner) : "/Volumes/\(name)"
+    }
+
+    private var _unmountedPorts: [Int?] = []
+    /// Ports passed to `unmountOwn`, in order.
+    var unmountedPorts: [Int?] { lock.withLock { _unmountedPorts } }
+    /// Makes `unmountOwn` throw (a mount that cannot be removed).
+    var failUnmount = false
+    override func unmountOwn(mountpoint: String, port: Int?, force: Bool) throws {
+        lock.withLock { _unmountedPorts.append(port) }
+        if failUnmount { throw Mounter.MountError.unmountFailed(stderr: "x", exitCode: 1) }
+        try unmount(mountpoint: mountpoint, force: force)
+    }
+
     override func reconcileLeftoverNFSMounts() -> [String] { [] }
     override func reconcileOrphanedRclone() -> OrphanReaper.Report { OrphanReaper.Report() }
 
@@ -171,8 +188,8 @@ final class SessionManagerTests: DebugTestCase {
 
     func testAddStoresS3AndFTPSecrets() throws {
         let f = try makeFixture()
-        let s3 = makeRemote(backend: s3Backend())
-        let ftp = makeRemote(backend: ftpBackend())
+        let s3 = makeRemote(name: "s3r", backend: s3Backend())
+        let ftp = makeRemote(name: "ftpr", backend: ftpBackend())
         try f.manager.add(s3, s3Secrets: S3Secrets(accessKeyID: "AK", secretAccessKey: "SK"))
         try f.manager.add(ftp, ftpSecrets: FTPSecrets(password: "ftppw"))
 
@@ -220,8 +237,8 @@ final class SessionManagerTests: DebugTestCase {
 
     func testUpdateS3AndFTPSecrets() throws {
         let f = try makeFixture()
-        let s3 = makeRemote(backend: s3Backend())
-        let ftp = makeRemote(backend: ftpBackend())
+        let s3 = makeRemote(name: "s3r", backend: s3Backend())
+        let ftp = makeRemote(name: "ftpr", backend: ftpBackend())
         try f.manager.add(s3, s3Secrets: S3Secrets(accessKeyID: "AK", secretAccessKey: "SK"))
         try f.manager.add(ftp, ftpSecrets: FTPSecrets(password: "one"))
 
@@ -404,8 +421,8 @@ final class SessionManagerTests: DebugTestCase {
 
     func testDeleteRemovesGenericAndS3Secrets() async throws {
         let f = try makeFixture()
-        let w = makeRemote(backend: webdavBackend())
-        let s3 = makeRemote(backend: s3Backend())
+        let w = makeRemote(name: "webr", backend: webdavBackend())
+        let s3 = makeRemote(name: "s3r", backend: s3Backend())
         try f.manager.add(w, optionSecrets: ["pass": "pw"])
         try f.manager.add(s3, s3Secrets: S3Secrets(accessKeyID: "AK", secretAccessKey: "SK"))
         try await f.manager.delete(w.id)
@@ -721,8 +738,8 @@ final class SessionManagerTests: DebugTestCase {
 
     func testShutdownAllReturnsWithinDeadlineWhenUnmountHangs() async throws {
         let f = try makeFixture()
-        let a = makeRemote(backend: s3Backend())
-        let b = makeRemote(backend: s3Backend())
+        let a = makeRemote(name: "a", backend: s3Backend(prefix: "a"))
+        let b = makeRemote(name: "b", backend: s3Backend(prefix: "b"))
         for r in [a, b] {
             try f.manager.add(r, s3Secrets: S3Secrets(accessKeyID: "AK", secretAccessKey: "SK"))
             try await f.manager.mount(remoteID: r.id)
@@ -738,8 +755,8 @@ final class SessionManagerTests: DebugTestCase {
 
     func testShutdownAllUnmountsInParallel() async throws {
         let f = try makeFixture()
-        for _ in 0..<3 {
-            let r = makeRemote(backend: s3Backend())
+        for i in 0..<3 {
+            let r = makeRemote(name: "r\(i)", backend: s3Backend(prefix: "p\(i)"))
             try f.manager.add(r, s3Secrets: S3Secrets(accessKeyID: "AK", secretAccessKey: "SK"))
             try await f.manager.mount(remoteID: r.id)
         }
@@ -977,8 +994,8 @@ final class SessionManagerTests: DebugTestCase {
 
     func testAutoMountAllReconcilesAndMountsAutoMountRemotes() async throws {
         let f = try makeFixture()
-        let auto = makeRemote(name: "auto", backend: s3Backend(), autoMount: true)
-        let manual = makeRemote(name: "manual", backend: s3Backend(), autoMount: false)
+        let auto = makeRemote(name: "auto", backend: s3Backend(prefix: "a"), autoMount: true)
+        let manual = makeRemote(name: "manual", backend: s3Backend(prefix: "m"), autoMount: false)
         let secrets = S3Secrets(accessKeyID: "AK", secretAccessKey: "SK")
         try f.manager.add(auto, s3Secrets: secrets)
         try f.manager.add(manual, s3Secrets: secrets)
@@ -1057,7 +1074,7 @@ extension SessionManagerTests {
         let clients = [SessionControlClient(), SessionControlClient()]
         let f = try makeFixture()
         let remotes = [makeRemote(name: "first", backend: sftpBackend()),
-                       makeRemote(name: "second", backend: sftpBackend())]
+                       makeRemote(name: "second", backend: .sftp(SFTPConfig(host: "example.com", port: 22, user: "alice", remotePath: "/two", authKind: .password)))]
         for (remote, client) in zip(remotes, clients) {
             try f.manager.add(remote)
             f.manager.startUploadMonitor(remoteID: remote.id, client: client)
@@ -1353,7 +1370,7 @@ extension SessionManagerTests {
         let tracker = FinderBadgeTracker(writer: writer)
         let f = try makeFixture(finderBadgeTracker: tracker, preferences: finderPreferences())
         let remotes = [makeRemote(name: "one", backend: sftpBackend()),
-                       makeRemote(name: "two", backend: sftpBackend())]
+                       makeRemote(name: "two", backend: .sftp(SFTPConfig(host: "example.com", port: 22, user: "alice", remotePath: "/two", authKind: .password)))]
         let clients = [SessionControlClient(), SessionControlClient()]
         for (remote, client) in zip(remotes, clients) {
             try f.manager.add(remote)

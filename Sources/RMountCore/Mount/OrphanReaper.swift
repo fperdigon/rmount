@@ -94,6 +94,15 @@ public struct OrphanReaper {
         listProcesses().filter { $0.ppid == 1 }.compactMap(Self.ownedRclone)
     }
 
+    /// RMount rclone servers that are children of THIS app (`ownPID`) but that no session or mount
+    /// attempt knows (`knownPIDs`): a cancelled or stuck mount that left its `rclone serve` running.
+    /// They serve nothing, and the orphan rule (parent is launchd) never catches them while the app
+    /// lives. Children of another RMount instance, and every rclone that is not provably ours, are skipped.
+    public static func leakedChildren(_ processes: [ProcessInfo], ownPID: Int32, knownPIDs: Set<Int32>) -> [OwnedRclone] {
+        processes.filter { $0.ppid == ownPID && $0.pid != ownPID && !knownPIDs.contains($0.pid) }
+            .compactMap(ownedRclone)
+    }
+
     /// Unmounts the localhost mounts served by an orphan, then stops the orphans and removes
     /// their temporary config. Mounts whose server is not a provable RMount orphan are left alone.
     @discardableResult

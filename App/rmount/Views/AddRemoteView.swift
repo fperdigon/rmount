@@ -59,6 +59,8 @@ struct AddRemoteView: View {
     @State private var bandwidth: String
     @State private var testTask: Task<Void, Never>?
     private var testing: Bool { testTask != nil }
+    /// A save is running or has succeeded: Save is off so it cannot create the remote twice.
+    @State private var saving = false
     @State private var testResult: ConnectionTestResult?
 
     init(manager: SessionManager, prefs: UserPreferences, editing: Remote? = nil) {
@@ -220,6 +222,7 @@ struct AddRemoteView: View {
                 .keyboardShortcut(.cancelAction)
             Button(isEditing ? "Save changes" : "Save") { save() }
                 .keyboardShortcut(.defaultAction)
+                .disabled(testing || saving)
                 .buttonStyle(.borderedProminent)
         }
         .padding(.horizontal, 20)
@@ -264,6 +267,9 @@ struct AddRemoteView: View {
         remote.autoTransfers = autoTransfers
         let bw = bandwidth.trimmingCharacters(in: .whitespaces)
         remote.bandwidthLimit = bw.isEmpty ? nil : bw
+        if let conflict = manager.conflictMessage(for: remote, editing: editingRemote) {
+            error = conflict; return nil
+        }
         error = nil
         return (remote, draft)
     }
@@ -287,7 +293,8 @@ struct AddRemoteView: View {
 
     private func save() {
         testResult = nil
-        guard let (remote, draft) = currentRemote() else { return }
+        guard !saving, !testing, let (remote, draft) = currentRemote() else { return }
+        saving = true
         do {
             switch kind {
             case .sftp:
@@ -305,7 +312,8 @@ struct AddRemoteView: View {
             }
             dismiss()
         } catch {
-            self.error = String(describing: error)
+            saving = false
+            self.error = error.localizedDescription
         }
     }
 }

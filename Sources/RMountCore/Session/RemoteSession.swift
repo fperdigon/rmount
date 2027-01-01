@@ -8,6 +8,8 @@ public final class RemoteSession: ObservableObject, Identifiable {
     /// Populated while in `.mounted` or `.starting`. Set by SessionManager.
     public internal(set) var rcloneProcess: Process?
     public internal(set) var mountpoint: String?
+    /// Port of this session's `rclone serve`, which tells its mount apart from another remote's on the same path.
+    public internal(set) var servePort: Int?
     /// For generated-key remotes, the temp file containing the decrypted private key
     /// while the mount is active. Cleaned up on unmount.
     public internal(set) var ephemeralKeyURL: URL?
